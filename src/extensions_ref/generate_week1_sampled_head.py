@@ -122,15 +122,37 @@ def generate(include_dir: Path, destination: Path) -> bool:
     ):
         compact = replace_checked(compact, before, after, count)
 
+    last_row_templates = sampled_templates(source_dir)
+    first_row_templates = last_row_templates
+    for before, after in (
+        ("SampledRowMMA", "FirstRowMMA"),
+        ("SampledRowGEMM", "FirstRowGEMM"),
+        ("simd_group_id / WN == 1", "simd_group_id / WN == 0"),
+        ("sampled_m = 3", "sampled_m = 0"),
+        ("n_serp = TN - 1 - n", "n_serp = n"),
+        ("Sampled row must be local row 63 in the original head tile",
+         "First-row sampling uses the original 64-row head tile"),
+        ("Local row 63 belongs to M fragment 3 of SIMD groups 2 and 3.",
+         "Local row 0 belongs to M fragment 0 of SIMD groups 0 and 1."),
+        ("original odd-row traversal", "original even-row traversal"),
+    ):
+        first_row_templates = first_row_templates.replace(before, after)
+    first_row_compact = replace_checked(compact, "gemm_compact(", "gemm_first_row(")
+    first_row_compact = replace_checked(first_row_compact, "SampledRowGEMM<", "FirstRowGEMM<")
+
     text = "\n".join(
         (
             '#include "mlx/backend/metal/kernels/utils.h"',
             '#include "mlx/backend/metal/kernels/steel/gemm/gemm.h"',
             original,
             WRITER,
-            sampled_templates(source_dir),
+            last_row_templates,
             compact,
             'instantiate_kernel("tiny_llm_week1_sampled_head", gemm_compact, '
+            "bfloat16_t, 64, 64, 16, 2, 2, false, true, float);",
+            first_row_templates,
+            first_row_compact,
+            'instantiate_kernel("tiny_llm_week1_sampled_head_first_row", gemm_first_row, '
             "bfloat16_t, 64, 64, 16, 2, 2, false, true, float);",
             "",
         )

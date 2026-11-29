@@ -222,10 +222,14 @@ class Qwen3ModelWeek1:
         # Generation only samples the final row. Other callers still get all logits.
         native = getattr(tiny_llm_ext_ref, "_ext", None)
         sampled_head = getattr(native, "_try_week1_sampled_head", None)
-        if inputs.shape != (1, 128) or sampled_head is None:
+        if sampled_head is None or inputs.shape not in ((1, 127), (1, 128), (1, 129)):
             return self(inputs)
 
-        h = self._normalized_hidden(inputs)
         weight = self.embedding.weight if self.w_lm_head is None else self.w_lm_head
+        if inputs.shape[1] != 128 and (
+            weight.shape != (151936, 2560) or weight.dtype != mx.bfloat16
+        ):
+            return self(inputs)
+        h = self._normalized_hidden(inputs)
         sampled = sampled_head(h, weight)
         return self._project(h) if sampled is None else sampled
