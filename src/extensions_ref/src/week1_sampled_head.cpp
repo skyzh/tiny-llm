@@ -15,11 +15,11 @@ namespace tiny_llm_ext_ref {
 #ifdef TINY_LLM_WEEK1_SAMPLED_HEAD
 namespace {
 
-constexpr int rows = 128;
 constexpr int width = 2560;
 constexpr int vocabulary = 151936;
 constexpr int tile_rows = 64;
 constexpr auto entry = "tiny_llm_week1_sampled_head";
+constexpr auto first_row_entry = "tiny_llm_week1_sampled_head_first_row";
 
 bool dense_base(const mx::array &x) {
     return x.flags().row_contiguous && x.strides(-1) == 1 && x.strides(-2) == width &&
@@ -40,27 +40,33 @@ public:
         constexpr int tiles_n = vocabulary / 64;
         constexpr bool disabled = false;
         constexpr bool aligned = true;
+        const int rows = inputs[0].shape(1);
+        const int tile_start = (rows - 1) / tile_rows * tile_rows;
+        const int valid_rows = rows - tile_start;
+        const bool aligned_m = valid_rows == tile_rows;
         const mx::metal::MTLFCList constants{
             {&disabled, MTL::DataType::DataTypeBool, 10},
             {&disabled, MTL::DataType::DataTypeBool, 100},
             {&disabled, MTL::DataType::DataTypeBool, 110},
-            {&aligned, MTL::DataType::DataTypeBool, 200},
+            {&aligned_m, MTL::DataType::DataTypeBool, 200},
             {&aligned, MTL::DataType::DataTypeBool, 201},
             {&aligned, MTL::DataType::DataTypeBool, 202},
         };
         auto &device = mx::metal::device(stream().device);
         auto *library = device.get_library("tiny_llm_ext_ref");
-        auto *kernel = device.get_kernel(entry, library, entry, constants);
+        const auto symbol = rows == 129 ? first_row_entry : entry;
+        // The 127- and 128-row calls share a symbol and specialize M differently.
+        const auto key = rows == 127 ? "tiny_llm_week1_sampled_head_partial" : symbol;
+        auto *kernel = device.get_kernel(symbol, library, key, constants);
         const mlx::steel::GEMMParams params{
-            tile_rows, vocabulary, width, width, width, vocabulary, tiles_n, 1,
-            int64_t(tile_rows) * width, 0, int64_t(tile_rows) * vocabulary,
+            valid_rows, vocabulary, width, width, width, vocabulary, tiles_n, 1,
+            int64_t(valid_rows) * width, 0, int64_t(valid_rows) * vocabulary,
             0, width / 16, 1,
         };
         out.set_data(mx::allocator::malloc(out.nbytes()));
         auto &encoder = mx::metal::get_command_encoder(stream());
         encoder.set_compute_pipeline_state(kernel);
-        // Offset into the original normalized backing. Row 127 becomes row 63.
-        encoder.set_input_array(inputs[0], 0, int64_t(rows - tile_rows) * width * inputs[0].itemsize());
+        encoder.set_input_array(inputs[0], 0, int64_t(tile_start) * width * inputs[0].itemsize());
         encoder.set_input_array(inputs[1], 1);
         encoder.set_output_array(out, 3);
         encoder.set_bytes(params, 4);
@@ -74,9 +80,14 @@ std::optional<mx::array> try_week1_sampled_head(const mx::array &normalized, con
 #ifdef TINY_LLM_WEEK1_SAMPLED_HEAD
     const auto stream = mx::to_stream(mx::StreamOrDevice{});
     if (stream.device.type != mx::Device::gpu || !mx::metal::is_available() ||
-        std::string_view(mx::version()) != "0.32.4" || normalized.shape() != mx::Shape{1, rows, width} ||
+        std::string_view(mx::version()) != "0.32.4" || normalized.ndim() != 3 ||
+        normalized.shape(0) != 1 || normalized.shape(2) != width ||
         weight.shape() != mx::Shape{vocabulary, width} || normalized.dtype() != mx::bfloat16 ||
         weight.dtype() != mx::bfloat16 || normalized.is_tracer() || weight.is_tracer()) {
+        return std::nullopt;
+    }
+    const auto rows = normalized.shape(1);
+    if (rows != 127 && rows != 128 && rows != 129) {
         return std::nullopt;
     }
 
