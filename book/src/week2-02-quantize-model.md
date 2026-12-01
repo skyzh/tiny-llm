@@ -569,12 +569,27 @@ pdm run main --solution tiny_llm --loader week2 \
 
 ## Check That the Model Really Uses Your Kernel
 
-Passing tests is not quite enough. The tests compare outputs and call your
-operators directly, but they do not check which path the model takes
-internally. Make sure that both a decode step and a long prompt go
-`quantized_linear` → `quantized_matmul` → your primitive → the simple kernel.
-An easy way to check is to put a temporary exception in `quantized_matmul`
-and confirm that the `main` command above hits it.
+Most Day 2 tests compare outputs or call your operators directly. One test
+also checks the route the model takes:
+`test_task_4_packed_model_uses_the_simple_kernel_for_prefill_and_decode`.
+It records every call to `quantized_matmul`, makes the Day 3
+`quantized_matvec_custom` fail the test if anything calls it, and then runs a
+three-token prompt and one decode token through a small `packed-weights`
+model. It passes when at least one recorded call used the simple kernel, no
+call asked for the simdgroup kernel, and the Day 3 matvec never ran. The
+whole Day 2 gate above already includes it, and you can run it alone:
+
+```bash
+pdm run test --week 2 --day 2 -- -k uses_the_simple_kernel
+```
+
+The prompt and the decode token share one call log, so a pass does not show
+that each step reached `quantized_matmul`, or that every projection did. A
+projection that never calls `quantized_matmul` simply leaves no record. To
+see each step separately, add a temporary print of `a.shape` in
+`quantized_matmul`, run the `main` command above, and confirm that calls
+appear while the prompt is processed and again for each one-token decode
+step. Remove the print before you benchmark.
 
 Then measure against Day 1, keeping the model, prompt length, output length,
 and logit mode identical. Putting both checkpoints in one benchmark run lets
