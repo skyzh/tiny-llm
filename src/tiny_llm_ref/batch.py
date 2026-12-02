@@ -48,23 +48,33 @@ def _pick_singleton_mlp_slot(model, offsets, caches):
     return slot
 
 
-def _has_leading_four_mlp_owners(model, offsets, caches):
+def _can_use_four_row_mlp(model, offsets, caches):
     if (
         len(offsets) != 5
         or any(type(offset) is not int for offset in offsets)
         or offsets[4] != 0
-        or any(offset <= 0 for offset in offsets[:4])
+        or offsets[1] < 0
+        or offsets[0] <= 0
+        or offsets[2] <= 0
+        or offsets[3] <= 0
         or len(caches) != 36
         or len(model.page_pools) != 36
     ):
         return False
+    # The only permitted interior hole stays at slot 1 in the MLP input.
+    interior_hole = offsets[1] == 0
+    live_slots = (0, 2, 3) if interior_hole else (0, 1, 2, 3)
     for cache, pool in zip(caches, model.page_pools, strict=True):
         if type(cache) is not BatchingKvCache or cache.max_active_requests != 5:
             return False
         entries = cache.kv_caches
-        if len(entries) != 5 or entries[4] is not None:
+        if (
+            len(entries) != 5
+            or entries[4] is not None
+            or (interior_hole and entries[1] is not None)
+        ):
             return False
-        for index in range(4):
+        for index in live_slots:
             entry = entries[index]
             if (
                 type(entry) is not _TinyKvPagedCache
@@ -409,7 +419,7 @@ def _batch_generate(
                     next_tokens = _step(
                         model, inputs, offsets, kv_cache, singleton_slot=singleton_slot
                     )
-                elif use_leading_four_mlp and _has_leading_four_mlp_owners(
+                elif use_leading_four_mlp and _can_use_four_row_mlp(
                     model, offsets, kv_cache
                 ):
                     next_tokens = _step(
