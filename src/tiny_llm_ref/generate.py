@@ -154,6 +154,28 @@ def speculative_generate(
     proposal_length: int = 4,
     max_tokens: int = 256,
 ) -> str:
+    return _speculative_generate(
+        draft_model,
+        model,
+        draft_tokenizer,
+        tokenizer,
+        prompt,
+        proposal_length,
+        max_tokens,
+    )
+
+
+def _speculative_generate(
+    draft_model: Qwen3ModelWeek2,
+    model: Qwen3ModelWeek2,
+    draft_tokenizer: TokenizerWrapper,
+    tokenizer: TokenizerWrapper,
+    prompt: str,
+    proposal_length: int = 4,
+    max_tokens: int = 256,
+    *,
+    vocabularies_differ=None,
+) -> str:
     if (
         not isinstance(proposal_length, int)
         or isinstance(proposal_length, bool)
@@ -190,7 +212,13 @@ def speculative_generate(
         raise ValueError(
             "draft and target tokenizers must expose comparable vocabularies"
         )
-    if target_get_vocab() != draft_get_vocab():
+    if vocabularies_differ is None:
+        different_vocabularies = target_get_vocab() != draft_get_vocab()
+    else:
+        different_vocabularies = vocabularies_differ(
+            tokenizer, draft_tokenizer, target_get_vocab, draft_get_vocab
+        )
+    if different_vocabularies:
         raise ValueError("draft and target tokenizers use different token ids")
 
     target_eos_ids = _eos_ids(tokenizer)
