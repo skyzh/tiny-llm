@@ -1,7 +1,8 @@
 import mlx.core as mx
 import pytest
 
-from tiny_llm_ref.generate import simple_generate_with_kv_cache
+from tiny_llm_ref._speculative_cli import _speculative_generate_for_cli
+from tiny_llm_ref.generate import simple_generate_with_kv_cache, speculative_generate
 from tiny_llm_ref.kv_cache import TinyKvFullCache
 from tiny_llm_ref.qwen3_week2 import (
     Qwen3ModelWeek2,
@@ -28,6 +29,13 @@ class _Tokenizer:
 
     def add_token(self, token):
         self.emitted.append(token)
+
+    def get_vocab(self):
+        return {"fixture": 10}
+
+    @property
+    def text(self):
+        return "".join(str(token) for token in self.emitted)
 
 
 def _model():
@@ -100,3 +108,58 @@ def test_cap_one_marking_and_release(
     assert len(released) == (36 if cap else 0)
     assert calls == ([] if cap == 0 else [length, 1] if cap == 2 else [length])
     assert len(tokenizer.emitted) == (cap if stop == "token" else 0)
+
+
+@pytest.mark.parametrize(
+    "generate,length,cap,bounded,stop,marked",
+    [
+        (_speculative_generate_for_cli, 251, 1, False, "token", True),
+        (_speculative_generate_for_cli, 4092, 1, False, "eos", True),
+        (_speculative_generate_for_cli, 251, 1, False, "error", True),
+        (_speculative_generate_for_cli, 256, 1, False, "token", False),
+        (_speculative_generate_for_cli, 251, 1, True, "token", False),
+        (_speculative_generate_for_cli, 251, 2, False, "token", False),
+        (speculative_generate, 251, 1, False, "token", False),
+    ],
+)
+def test_speculative_cap_one_marker_is_private_to_the_reference_cli(
+    monkeypatch, generate, length, cap, bounded, stop, marked
+):
+    model = _model()
+    model.use_bounded_kv_capacity = bounded
+    tokenizer = _Tokenizer(length)
+    calls, released = [], []
+
+    class UnusedDraft:
+        def create_kv_cache(self):
+            pytest.fail("target-only request allocated a draft cache")
+
+    def forward(instance, ids, offset, cache, *, logits_to_keep):
+        assert instance is model and logits_to_keep == 1
+        calls.append((offset, ids.size))
+        for owner in cache:
+            assert getattr(owner, "_disposable_prefill_length", None) == (
+                length if marked else None
+            )
+            owner.offset = offset + ids.size
+        if stop == "error":
+            raise RuntimeError("prefill failed")
+        return mx.array([[[1.0, 0.0] if stop == "eos" else [0.0, 1.0]]])
+
+    def release(owner):
+        assert not hasattr(owner, "_disposable_prefill_length")
+        released.append(owner)
+
+    monkeypatch.setattr(Qwen3ModelWeek2, "__call__", forward)
+    monkeypatch.setattr(TinyKvFullCache, "release", release)
+
+    args = (UnusedDraft(), model, _Tokenizer(length), tokenizer, "fixture")
+    options = {"proposal_length": 4 if cap == 1 else 0, "max_tokens": cap}
+    if stop == "error":
+        with pytest.raises(RuntimeError, match="prefill failed"):
+            generate(*args, **options)
+    else:
+        assert generate(*args, **options) == ("1" * cap if stop == "token" else "")
+
+    assert len(released) == 36
+    assert calls == ([(0, length)] if cap == 1 else [(0, length), (length, 1)])

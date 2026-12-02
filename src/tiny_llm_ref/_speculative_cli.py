@@ -1,4 +1,4 @@
-"""Vocabulary comparison for the reference CLI's private tokenizer pair."""
+"""Private Week 2 reference CLI options for speculative generation."""
 
 from functools import partial
 from types import MethodType
@@ -63,5 +63,7 @@ def _vocabularies_differ(target, draft, target_get_vocab, draft_get_vocab):
 
 
 _speculative_generate_for_cli = partial(
-    _speculative_generate, vocabularies_differ=_vocabularies_differ
+    _speculative_generate,
+    vocabularies_differ=_vocabularies_differ,
+    allow_disposable_prefill=True,
 )

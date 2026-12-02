@@ -175,6 +175,7 @@ def _speculative_generate(
     max_tokens: int = 256,
     *,
     vocabularies_differ=None,
+    allow_disposable_prefill: bool = False,
 ) -> str:
     if (
         not isinstance(proposal_length, int)
@@ -303,7 +304,18 @@ def _speculative_generate(
             token_id = _token_id(token)
         return _finish()
 
+    disposable_prefill = False
     try:
+        # At a one-token cap the target prefill is the last model call.
+        if (
+            allow_disposable_prefill
+            and max_tokens == 1
+            and type(model) is Qwen3ModelWeek2
+            and not model.use_bounded_kv_capacity
+        ):
+            disposable_prefill = model._mark_disposable_prefill(
+                kv_cache, len(target_prompt_tokens)
+            )
         token_id, offset = _prefill(model, target_prompt_tokens, kv_cache)
         _assert_cache_offset(kv_cache, offset)
         if token_id in target_eos_ids:
@@ -435,4 +447,7 @@ def _speculative_generate(
             _assert_cache_offset(draft_kv_cache, draft_offset)
     finally:
         _release_kv_cache(draft_kv_cache)
+        if disposable_prefill:
+            for layer_cache in kv_cache:
+                del layer_cache._disposable_prefill_length
         _release_kv_cache(kv_cache)
