@@ -751,8 +751,9 @@ capture above:
 
 It is not established that a trace made with `capture-week2` and
 `gpudebug … profile run` contains the samples this reader needs. Treat it as
-an experiment, not as part of the Week 2 route. Day 5 ends with a case study
-of what this view showed on a later build.
+an experiment, not as part of the Week 2 route.
+[Day 6](./week2-06-tiled-prefill-attention.md#case-study-profiling-a-later-build)
+ends with a case study of what this view showed on a later build.
 
 ### If You Cannot Capture
 
