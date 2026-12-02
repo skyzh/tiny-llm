@@ -8,8 +8,12 @@ from .paged_kv_cache import TinyKvPagedCache as _TinyKvPagedCache
 from .qwen3_week3 import Qwen3ModelWeek3 as _Qwen3ModelWeek3
 
 
-def _step(model, y, offsets, kv_cache, *, singleton_slot=None):
-    if singleton_slot is None:
+def _step(model, y, offsets, kv_cache, *, singleton_slot=None, leading_four=False):
+    if leading_four:
+        logits = model._forward(
+            y, offsets, kv_cache, logits_to_keep=1, leading_four=True
+        )
+    elif singleton_slot is None:
         logits = model(y, offsets, kv_cache, logits_to_keep=1)
     else:
         logits = model._forward(
@@ -42,6 +46,33 @@ def _pick_singleton_mlp_slot(model, offsets, caches):
         ):
             return None
     return slot
+
+
+def _has_leading_four_mlp_owners(model, offsets, caches):
+    if (
+        len(offsets) != 5
+        or any(type(offset) is not int for offset in offsets)
+        or offsets[4] != 0
+        or any(offset <= 0 for offset in offsets[:4])
+        or len(caches) != 36
+        or len(model.page_pools) != 36
+    ):
+        return False
+    for cache, pool in zip(caches, model.page_pools, strict=True):
+        if type(cache) is not BatchingKvCache or cache.max_active_requests != 5:
+            return False
+        entries = cache.kv_caches
+        if len(entries) != 5 or entries[4] is not None:
+            return False
+        for index in range(4):
+            entry = entries[index]
+            if (
+                type(entry) is not _TinyKvPagedCache
+                or entry.pool is not pool
+                or entry.offset != offsets[index]
+            ):
+                return False
+    return True
 
 
 class Request:
@@ -205,6 +236,7 @@ def _batch_generate_with_cli_tokenizer(
     _reuse_first_page=True,
     _release_snapshot_after_last_lookup=False,
     _use_singleton_mlp=False,
+    _use_leading_four_mlp=False,
 ):
     """Run the reference CLI queue with its freshly loaded tokenizer.
 
@@ -215,6 +247,12 @@ def _batch_generate_with_cli_tokenizer(
         _FirstPageCopy.for_queue(model, prefill_step) if _reuse_first_page else None
     )
     try:
+        supports_narrow_mlp = (
+            (_use_singleton_mlp or _use_leading_four_mlp)
+            and batch_size == 5
+            and type(model) is _Qwen3ModelWeek3
+            and model._supports_singleton_mlp()
+        )
         return _batch_generate(
             model,
             tokenizer,
@@ -225,12 +263,8 @@ def _batch_generate_with_cli_tokenizer(
             _CliRequest,
             prefix_copy=prefix_copy,
             release_snapshot_after_last_lookup=_release_snapshot_after_last_lookup,
-            use_singleton_mlp=(
-                _use_singleton_mlp
-                and batch_size == 5
-                and type(model) is _Qwen3ModelWeek3
-                and model._supports_singleton_mlp()
-            ),
+            use_singleton_mlp=_use_singleton_mlp and supports_narrow_mlp,
+            use_leading_four_mlp=_use_leading_four_mlp and supports_narrow_mlp,
         )
     finally:
         if prefix_copy is not None:
@@ -249,6 +283,7 @@ def _batch_generate(
     prefix_copy=None,
     release_snapshot_after_last_lookup=False,
     use_singleton_mlp=False,
+    use_leading_four_mlp=False,
 ):
     if max_seq_len <= 0:
         raise ValueError("max_seq_len must be positive")
@@ -370,12 +405,18 @@ def _batch_generate(
                     if use_singleton_mlp
                     else None
                 )
-                if singleton_slot is None:
-                    next_tokens = _step(model, inputs, offsets, kv_cache)
-                else:
+                if singleton_slot is not None:
                     next_tokens = _step(
                         model, inputs, offsets, kv_cache, singleton_slot=singleton_slot
                     )
+                elif use_leading_four_mlp and _has_leading_four_mlp_owners(
+                    model, offsets, kv_cache
+                ):
+                    next_tokens = _step(
+                        model, inputs, offsets, kv_cache, leading_four=True
+                    )
+                else:
+                    next_tokens = _step(model, inputs, offsets, kv_cache)
                 for i in range(batch_size):
                     req = decode_requests[i]
                     if req is not None:

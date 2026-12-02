@@ -234,16 +234,25 @@ class Qwen3TransformerBlock:
     ) -> mx.array:
         return self._forward(x, offset, cache, mask)
 
-    def _forward(self, x, offset, cache, mask, *, singleton_slot=None):
+    def _forward(
+        self, x, offset, cache, mask, *, singleton_slot=None, leading_four=False
+    ):
         r = self.self_attn(self.input_layernorm(x), offset, cache, mask)
         h = x + r
         normalized = self.post_attention_layernorm(h)
         if (
-            singleton_slot is None
+            (singleton_slot is None and not leading_four)
             or normalized.shape != (5, 1, 2560)
             or normalized.dtype != mx.bfloat16
         ):
             return h + self.mlp(normalized)
+
+        if leading_four:
+            # Only the four owned rows need an MLP delta. Keep the residual width.
+            narrowed = self.mlp(normalized[:4])
+            return h + mx.concatenate(
+                [narrowed, mx.zeros((1, 1, 2560), dtype=narrowed.dtype)], axis=0
+            )
 
         # Keep two adjacent vectors on the MLX affine wide route. Only the
         # live result is used; attention and the residual remain width five.
@@ -419,11 +428,22 @@ class Qwen3ModelWeek3:
             )
         )
 
-    def _forward(self, inputs, offset, cache, logits_to_keep, *, singleton_slot=None):
+    def _forward(
+        self,
+        inputs,
+        offset,
+        cache,
+        logits_to_keep,
+        *,
+        singleton_slot=None,
+        leading_four=False,
+    ):
         h = self.embedding(inputs)
         for index in range(self.num_hidden_layers):
             layer = self.layers_inner[index]
-            if singleton_slot is None:
+            if leading_four:
+                h = layer._forward(h, offset, cache[index], "causal", leading_four=True)
+            elif singleton_slot is None:
                 h = layer(h, offset, cache[index], mask="causal")
             else:
                 h = layer._forward(
