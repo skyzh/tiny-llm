@@ -8,8 +8,21 @@ from .paged_kv_cache import TinyKvPagedCache as _TinyKvPagedCache
 from .qwen3_week3 import Qwen3ModelWeek3 as _Qwen3ModelWeek3
 
 
-def _step(model, y, offsets, kv_cache, *, singleton_slot=None, leading_four=False):
-    if leading_four:
+def _step(
+    model,
+    y,
+    offsets,
+    kv_cache,
+    *,
+    singleton_slot=None,
+    leading_four=False,
+    packed_four=False,
+):
+    if packed_four:
+        logits = model._forward(
+            y, offsets, kv_cache, logits_to_keep=1, packed_four=True
+        )
+    elif leading_four:
         logits = model._forward(
             y, offsets, kv_cache, logits_to_keep=1, leading_four=True
         )
@@ -48,32 +61,38 @@ def _pick_singleton_mlp_slot(model, offsets, caches):
     return slot
 
 
-def _can_use_four_row_mlp(model, offsets, caches):
+def _pick_four_row_mlp_restore_slot(model, offsets, caches):
     if (
         len(offsets) != 5
         or any(type(offset) is not int for offset in offsets)
-        or offsets[4] != 0
-        or offsets[1] < 0
         or offsets[0] <= 0
         or offsets[2] <= 0
         or offsets[3] <= 0
         or len(caches) != 36
         or len(model.page_pools) != 36
     ):
-        return False
-    # The only permitted interior hole stays at slot 1 in the MLP input.
-    interior_hole = offsets[1] == 0
-    live_slots = (0, 2, 3) if interior_hole else (0, 1, 2, 3)
+        return None
+
+    slot_one_idle = offsets[1] == 0
+    if offsets[4] == 0 and offsets[1] >= 0:
+        idle_slot = 4
+        live_slots = (0, 2, 3) if slot_one_idle else (0, 1, 2, 3)
+    elif slot_one_idle and offsets[4] > 0:
+        idle_slot = 1
+        live_slots = (0, 2, 3, 4)
+    else:
+        return None
+
     for cache, pool in zip(caches, model.page_pools, strict=True):
         if type(cache) is not BatchingKvCache or cache.max_active_requests != 5:
-            return False
+            return None
         entries = cache.kv_caches
         if (
             len(entries) != 5
-            or entries[4] is not None
-            or (interior_hole and entries[1] is not None)
+            or entries[idle_slot] is not None
+            or (slot_one_idle and entries[1] is not None)
         ):
-            return False
+            return None
         for index in live_slots:
             entry = entries[index]
             if (
@@ -81,8 +100,8 @@ def _can_use_four_row_mlp(model, offsets, caches):
                 or entry.pool is not pool
                 or entry.offset != offsets[index]
             ):
-                return False
-    return True
+                return None
+    return idle_slot
 
 
 class Request:
@@ -415,13 +434,20 @@ def _batch_generate(
                     if use_singleton_mlp
                     else None
                 )
+                four_row_restore_slot = (
+                    _pick_four_row_mlp_restore_slot(model, offsets, kv_cache)
+                    if use_leading_four_mlp and singleton_slot is None
+                    else None
+                )
                 if singleton_slot is not None:
                     next_tokens = _step(
                         model, inputs, offsets, kv_cache, singleton_slot=singleton_slot
                     )
-                elif use_leading_four_mlp and _can_use_four_row_mlp(
-                    model, offsets, kv_cache
-                ):
+                elif four_row_restore_slot == 1:
+                    next_tokens = _step(
+                        model, inputs, offsets, kv_cache, packed_four=True
+                    )
+                elif four_row_restore_slot == 4:
                     next_tokens = _step(
                         model, inputs, offsets, kv_cache, leading_four=True
                     )

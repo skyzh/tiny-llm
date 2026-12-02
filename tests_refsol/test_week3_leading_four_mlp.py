@@ -23,45 +23,65 @@ def _set_owners(model, holders, offsets):
                 entry.offset = offset
 
 
-def test_four_row_mlp_accepts_only_the_two_supported_occupancies():
+def test_four_row_mlp_selects_only_the_three_supported_occupancies():
     model, holders = _owners()
     for occupancy in product((False, True), repeat=5):
         offsets = [127 + slot if live else 0 for slot, live in enumerate(occupancy)]
         _set_owners(model, holders, offsets)
-        assert batch._can_use_four_row_mlp(model, offsets, holders) == (
-            occupancy
-            in ((True, True, True, True, False), (True, False, True, True, False))
+        expected_idle_slot = {
+            (True, True, True, True, False): 4,
+            (True, False, True, True, False): 4,
+            (True, False, True, True, True): 1,
+        }.get(occupancy)
+        assert (
+            batch._pick_four_row_mlp_restore_slot(model, offsets, holders)
+            == expected_idle_slot
         )
 
 
-@pytest.mark.parametrize("interior_offset", [0, 128])
-def test_four_row_mlp_rejects_stale_owners_in_the_last_layer(interior_offset):
+@pytest.mark.parametrize(
+    "offsets, idle_slot",
+    [
+        ([127, 128, 129, 130, 0], 4),
+        ([127, 0, 129, 130, 0], 4),
+        ([127, 0, 129, 130, 131], 1),
+    ],
+)
+def test_four_row_mlp_rejects_stale_owners_in_the_last_layer(offsets, idle_slot):
     model, holders = _owners()
-    offsets = [127, interior_offset, 129, 130, 0]
+    offsets = list(offsets)
     _set_owners(model, holders, offsets)
-    assert batch._can_use_four_row_mlp(model, offsets, holders)
+    assert batch._pick_four_row_mlp_restore_slot(model, offsets, holders) == idle_slot
     for offset in (128, 129):
         offsets[0] = offset
-        assert not batch._can_use_four_row_mlp(model, offsets, holders)
+        assert batch._pick_four_row_mlp_restore_slot(model, offsets, holders) is None
         for holder in holders:
             holder.kv_caches[0].offset = offset
-        assert batch._can_use_four_row_mlp(model, offsets, holders)
-    entry = holders[-1].kv_caches[3]
-    entry.offset += 1
-    assert not batch._can_use_four_row_mlp(model, offsets, holders)
-    entry.offset -= 1
-    entry.pool = model.page_pools[0]
-    assert not batch._can_use_four_row_mlp(model, offsets, holders)
-    entry.pool = model.page_pools[-1]
-    for absent_slot in (1, 4) if interior_offset == 0 else (4,):
-        holders[-1].kv_caches[absent_slot] = TinyKvPagedCache(entry.pool)
-        assert not batch._can_use_four_row_mlp(model, offsets, holders)
-        holders[-1].kv_caches[absent_slot] = None
-    holders[-1].kv_caches[3] = object()
-    assert not batch._can_use_four_row_mlp(model, offsets, holders)
+        assert batch._pick_four_row_mlp_restore_slot(model, offsets, holders) == idle_slot
+
+    for slot, offset in enumerate(offsets):
+        entries = holders[-1].kv_caches
+        if offset == 0:
+            entries[slot] = TinyKvPagedCache(model.page_pools[-1])
+            assert batch._pick_four_row_mlp_restore_slot(model, offsets, holders) is None
+            entries[slot] = None
+            continue
+        entry = entries[slot]
+        entry.offset += 1
+        assert batch._pick_four_row_mlp_restore_slot(model, offsets, holders) is None
+        entry.offset -= 1
+        entry.pool = model.page_pools[0]
+        assert batch._pick_four_row_mlp_restore_slot(model, offsets, holders) is None
+        entry.pool = model.page_pools[-1]
+        entries[slot] = object()
+        assert batch._pick_four_row_mlp_restore_slot(model, offsets, holders) is None
+        entries[slot] = entry
 
 
-def test_leading_four_reconstructs_the_full_width_residual():
+@pytest.mark.parametrize(
+    "route, idle_slot", [({"leading_four": True}, 4), ({"packed_four": True}, 1)]
+)
+def test_four_row_mlp_reconstructs_the_full_width_residual(route, idle_slot):
     block = object.__new__(Qwen3TransformerBlock)
     shapes = []
     block.input_layernorm = lambda x: x
@@ -78,13 +98,14 @@ def test_leading_four_reconstructs_the_full_width_residual():
             mx.arange(5).reshape(5, 1, 1).astype(mx.bfloat16), (5, 1, 2560)
         )
         stock = block(x, None, None)
-        actual = block._forward(x, None, None, None, leading_four=True)
-        assert mx.array_equal(actual[:4], stock[:4]).item()
-        assert mx.array_equal(actual[4], x[4] + 1).item()
+        actual = block._forward(x, None, None, None, **route)
+        for slot in range(5):
+            expected = x[slot] + 1 if slot == idle_slot else stock[slot]
+            assert mx.array_equal(actual[slot], expected).item()
         assert shapes == [(5, 1, 2560), (4, 1, 2560)]
         shapes.clear()
-        block._forward(x.astype(mx.float32), None, None, None, leading_four=True)
-        block._forward(x[:, :, :128], None, None, None, leading_four=True)
+        block._forward(x.astype(mx.float32), None, None, None, **route)
+        block._forward(x[:, :, :128], None, None, None, **route)
         assert shapes == [(5, 1, 2560), (5, 1, 128)]
 
 
@@ -108,12 +129,13 @@ class _Tokenizer:
 class _Model:
     num_hidden_layers = 36
 
-    def __init__(self, fail=False, fail_on_hole=False):
+    def __init__(self, fail=False, fail_on_hole=False, finish_marked_at=3):
         self.page_pools = [TinyKvPagedPool() for _ in range(self.num_hidden_layers)]
         self.routes = []
         self.holders = None
         self.fail = fail
         self.fail_on_hole = fail_on_hole
+        self.finish_marked_at = finish_marked_at
         self.decode_offsets = []
 
     def _supports_singleton_mlp(self):
@@ -134,24 +156,30 @@ class _Model:
         *,
         singleton_slot=None,
         leading_four=False,
+        packed_four=False,
     ):
         assert logits_to_keep == 1
         tokens = mx.where(inputs == 2, 2, 1)
         if type(caches[0]) is BatchingKvCache:
             self.holders = caches
-            self.routes.append((singleton_slot, leading_four))
+            self.routes.append((singleton_slot, leading_four, packed_four))
             self.decode_offsets.append(tuple(offsets))
-            if leading_four and (self.fail or (self.fail_on_hole and offsets[1] == 0)):
-                raise RuntimeError("injected leading-four failure")
-            # Let the marked second request leave after the fourth request joins.
-            finished = (inputs == 2) & (mx.array(offsets)[:, None] >= 3)
+            if (leading_four and self.fail) or (
+                self.fail_on_hole
+                and (packed_four or (leading_four and offsets[1] == 0))
+            ):
+                raise RuntimeError("injected four-row failure")
+            # Let the marked second request leave after the final request joins.
+            finished = (inputs == 2) & (
+                mx.array(offsets)[:, None] >= self.finish_marked_at
+            )
             tokens = mx.where(finished, 3, tokens)
             for cache in caches:
                 for entry in cache.kv_caches:
                     if entry is not None:
                         entry.offset += 1
         else:
-            assert singleton_slot is None and not leading_four
+            assert singleton_slot is None and not leading_four and not packed_four
             for entry in caches:
                 entry.offset += 1
         return (mx.arange(4) == tokens[..., None]).astype(mx.float32)
@@ -165,7 +193,7 @@ def test_private_queue_keeps_singleton_and_cleans_up_leading_four(monkeypatch, f
     prompts = ["0"] * 6
     with mx.stream(mx.cpu):
         if fail:
-            with pytest.raises(RuntimeError, match="injected leading-four failure"):
+            with pytest.raises(RuntimeError, match="injected four-row failure"):
                 batch._batch_generate_with_cli_tokenizer(
                     model,
                     _Tokenizer(),
@@ -189,19 +217,27 @@ def test_private_queue_keeps_singleton_and_cleans_up_leading_four(monkeypatch, f
             assert actual == batch.batch_generate(
                 stock, _Tokenizer(), prompts, **options
             )
-            assert stock.routes and set(stock.routes) == {(None, False)}
-            assert (None, False) in model.routes  # Full occupancy takes the stock path.
-    assert model.routes[0] == (0, False)
-    assert (None, True) in model.routes
+            assert stock.routes and set(stock.routes) == {(None, False, False)}
+            assert (
+                None,
+                False,
+                False,
+            ) in model.routes  # Full occupancy takes the stock path.
+    assert model.routes[0] == (0, False, False)
+    assert (None, True, False) in model.routes
     assert all(holder.kv_caches == [None] * 5 for holder in model.holders)
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_private_queue_dispatches_and_cleans_up_the_interior_hole(monkeypatch, fail):
+@pytest.mark.parametrize("packed", [False, True])
+def test_private_queue_dispatches_and_cleans_up_the_interior_hole(
+    monkeypatch, fail, packed
+):
     monkeypatch.setattr(batch, "_Qwen3ModelWeek3", _Model)
-    model = _Model(fail_on_hole=fail)
+    finish_marked_at = 4 if packed else 3
+    model = _Model(fail_on_hole=fail, finish_marked_at=finish_marked_at)
     options = dict(max_seq_len=9, batch_size=5, prefill_step=128)
-    prompts = ["0", "2", "0", "0"]
+    prompts = ["0", "2", "0", "0", "0"] if packed else ["0", "2", "0", "0"]
 
     def generate():
         return batch._batch_generate_with_cli_tokenizer(
@@ -216,10 +252,10 @@ def test_private_queue_dispatches_and_cleans_up_the_interior_hole(monkeypatch, f
 
     with mx.stream(mx.cpu):
         if fail:
-            with pytest.raises(RuntimeError, match="injected leading-four failure"):
+            with pytest.raises(RuntimeError, match="injected four-row failure"):
                 generate()
         else:
-            stock = _Model()
+            stock = _Model(finish_marked_at=finish_marked_at)
             assert generate() == batch.batch_generate(
                 stock, _Tokenizer(), prompts, **options
             )
@@ -227,8 +263,10 @@ def test_private_queue_dispatches_and_cleans_up_the_interior_hole(monkeypatch, f
     hole_routes = [
         route
         for offsets, route in zip(model.decode_offsets, model.routes, strict=True)
-        if tuple(offset > 0 for offset in offsets) == (True, False, True, True, False)
+        if tuple(offset > 0 for offset in offsets) == (True, False, True, True, packed)
     ]
-    assert hole_routes and all(route == (None, True) for route in hole_routes)
-    assert model.routes[0] == (0, False)
+    assert hole_routes and all(
+        route == (None, not packed, packed) for route in hole_routes
+    )
+    assert model.routes[0] == (0, False, False)
     assert all(holder.kv_caches == [None] * 5 for holder in model.holders)
