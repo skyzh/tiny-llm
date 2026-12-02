@@ -112,9 +112,9 @@ The `task_1` test calls `quantized_matmul` with `use_simdgroup=True` on a
 one-row decode shape and checks that its output agrees with
 `quantized_matmul_vanilla`. It checks values only. It cannot see which kernel
 `eval_gpu` launched, so it also passes if your dispatch still falls back to
-Day 2's simple kernel. To confirm the launch itself, put a temporary
-`throw std::runtime_error("matvec branch");` in the matvec branch of
-`eval_gpu`, rebuild, and rerun the command: the test should now fail with that
+Day 2's simple kernel. To check that `eval_gpu` takes the matvec branch, put
+a temporary `throw std::runtime_error("matvec branch");` at the start of that
+branch, rebuild, and rerun the command: the test should now fail with that
 message. Remove the line and rebuild before you continue.
 
 ## Task 2: Route Small Row Counts to It
