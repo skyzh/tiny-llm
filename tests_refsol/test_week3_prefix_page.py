@@ -20,6 +20,7 @@ def model():
     model = Qwen3ModelWeek3.__new__(Qwen3ModelWeek3)
     model.page_size = PAGE_SIZE
     model.precision = mx.bfloat16
+    model.use_mlx_quantized_linear = False
     model.num_hidden_layers = LAYERS
     model.page_pools = [TinyKvPagedPool(page_size=PAGE_SIZE) for _ in range(LAYERS)]
     attn = SimpleNamespace(use_paged_attention=True, num_kv_heads=8, head_dim=128)

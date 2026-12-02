@@ -1,7 +1,9 @@
+from contextlib import nullcontext as _nullcontext
 import mlx.core as mx
 from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, TokenizerWrapper
 from datetime import datetime
 
+from ._decode_packs import _DecodePackTurn, _supports_decode_packs
 from ._prefix_page import _FirstPageCopy
 from .kv_cache import BatchingKvCache
 from .paged_kv_cache import TinyKvPagedCache as _TinyKvPagedCache
@@ -266,6 +268,7 @@ def _batch_generate_with_cli_tokenizer(
     _release_snapshot_after_last_lookup=False,
     _use_singleton_mlp=False,
     _use_leading_four_mlp=False,
+    _reuse_decode_packs=False,
 ):
     """Run the reference CLI queue with its freshly loaded tokenizer.
 
@@ -294,6 +297,15 @@ def _batch_generate_with_cli_tokenizer(
             release_snapshot_after_last_lookup=_release_snapshot_after_last_lookup,
             use_singleton_mlp=_use_singleton_mlp and supports_narrow_mlp,
             use_leading_four_mlp=_use_leading_four_mlp and supports_narrow_mlp,
+            reuse_decode_packs=(
+                _reuse_decode_packs
+                and batch_size == 5
+                and type(model) is _Qwen3ModelWeek3
+                and model.precision == mx.bfloat16
+                and model.page_size == 128
+                and len(model.page_pools) == model.num_hidden_layers == 36
+                and _supports_decode_packs()
+            ),
         )
     finally:
         if prefix_copy is not None:
@@ -313,6 +325,7 @@ def _batch_generate(
     release_snapshot_after_last_lookup=False,
     use_singleton_mlp=False,
     use_leading_four_mlp=False,
+    reuse_decode_packs=False,
 ):
     if max_seq_len <= 0:
         raise ValueError("max_seq_len must be positive")
@@ -417,61 +430,71 @@ def _batch_generate(
 
             # After the prefill request moves forward one step, we do the decode
             if any(req is not None for req in decode_requests):
-                next_tokens = []
-                offsets = []
-                for req in decode_requests:
-                    if req is not None:
-                        next_tokens.append(req.next_token)
-                        offsets.append(req.offset)
+                turn = (
+                    _DecodePackTurn(kv_cache, model.page_pools)
+                    if reuse_decode_packs
+                    else _nullcontext()
+                )
+                with turn:
+                    next_tokens = []
+                    offsets = []
+                    for req in decode_requests:
+                        if req is not None:
+                            next_tokens.append(req.next_token)
+                            offsets.append(req.offset)
+                        else:
+                            next_tokens.append(0)
+                            offsets.append(0)
+                    next_tokens = mx.array(next_tokens)
+                    # decode
+                    inputs = next_tokens.reshape(-1, 1)
+                    singleton_slot = (
+                        _pick_singleton_mlp_slot(model, offsets, kv_cache)
+                        if use_singleton_mlp
+                        else None
+                    )
+                    four_row_restore_slot = (
+                        _pick_four_row_mlp_restore_slot(model, offsets, kv_cache)
+                        if use_leading_four_mlp and singleton_slot is None
+                        else None
+                    )
+                    if singleton_slot is not None:
+                        next_tokens = _step(
+                            model,
+                            inputs,
+                            offsets,
+                            kv_cache,
+                            singleton_slot=singleton_slot,
+                        )
+                    elif four_row_restore_slot == 1:
+                        next_tokens = _step(
+                            model, inputs, offsets, kv_cache, packed_four=True
+                        )
+                    elif four_row_restore_slot == 4:
+                        next_tokens = _step(
+                            model, inputs, offsets, kv_cache, leading_four=True
+                        )
                     else:
-                        next_tokens.append(0)
-                        offsets.append(0)
-                next_tokens = mx.array(next_tokens)
-                # decode
-                inputs = next_tokens.reshape(-1, 1)
-                singleton_slot = (
-                    _pick_singleton_mlp_slot(model, offsets, kv_cache)
-                    if use_singleton_mlp
-                    else None
-                )
-                four_row_restore_slot = (
-                    _pick_four_row_mlp_restore_slot(model, offsets, kv_cache)
-                    if use_leading_four_mlp and singleton_slot is None
-                    else None
-                )
-                if singleton_slot is not None:
-                    next_tokens = _step(
-                        model, inputs, offsets, kv_cache, singleton_slot=singleton_slot
-                    )
-                elif four_row_restore_slot == 1:
-                    next_tokens = _step(
-                        model, inputs, offsets, kv_cache, packed_four=True
-                    )
-                elif four_row_restore_slot == 4:
-                    next_tokens = _step(
-                        model, inputs, offsets, kv_cache, leading_four=True
-                    )
-                else:
-                    next_tokens = _step(model, inputs, offsets, kv_cache)
-                for i in range(batch_size):
-                    req = decode_requests[i]
-                    if req is not None:
-                        req.decode_done(next_tokens[i].item())
-                        remove_reason = None
-                        if req.is_done:
-                            remove_reason = req.finish_reason
-                        elif req.reaches_max_seq_len(max_seq_len):
-                            remove_reason = "max seq len"
-                        if remove_reason is not None:
-                            print(
-                                f"Removing request {i} due to {remove_reason}",
-                                flush=True,
-                            )
-                            text = req.text()
-                            for layer_cache in kv_cache:
-                                layer_cache.remove_request(i)
-                            result.append((req.prompt_idx, text))
-                            decode_requests[i] = None
+                        next_tokens = _step(model, inputs, offsets, kv_cache)
+                    for i in range(batch_size):
+                        req = decode_requests[i]
+                        if req is not None:
+                            req.decode_done(next_tokens[i].item())
+                            remove_reason = None
+                            if req.is_done:
+                                remove_reason = req.finish_reason
+                            elif req.reaches_max_seq_len(max_seq_len):
+                                remove_reason = "max seq len"
+                            if remove_reason is not None:
+                                print(
+                                    f"Removing request {i} due to {remove_reason}",
+                                    flush=True,
+                                )
+                                text = req.text()
+                                for layer_cache in kv_cache:
+                                    layer_cache.remove_request(i)
+                                result.append((req.prompt_idx, text))
+                                decode_requests[i] = None
                 _print_progress(
                     decode_requests,
                     pending_prefill_request,

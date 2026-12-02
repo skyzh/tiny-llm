@@ -3,7 +3,8 @@ from typing import Any
 import mlx.core as mx
 from extensions_ref.tiny_llm_ext_ref import _ext as _mlp_m64_native
 
-from .attention import paged_attention
+from ._decode_packs import _select_decode_pack
+from .attention import _paged_attention, paged_attention
 from .embedding import QuantizedEmbedding
 from .kv_cache import TinyKvCache
 from .moe import Moe
@@ -85,7 +86,14 @@ class Qwen3MultiHeadAttention:
                 mask_length=L,
                 mask=mask,
             )
-            x = paged_attention(
+            decode_pack = _select_decode_pack(cache, projection_q, metadata)
+            if decode_pack is None:
+                reader = paged_attention
+                reader_options = {}
+            else:
+                reader = _paged_attention
+                reader_options = {"decode_pack": decode_pack}
+            x = reader(
                 projection_q,
                 metadata.key_pages,
                 metadata.value_pages,
@@ -94,6 +102,7 @@ class Qwen3MultiHeadAttention:
                 metadata.page_size,
                 scale=self.scale,
                 mask=metadata.mask,
+                **reader_options,
             )
         else:
             key, value, _, mask = cache.update_and_fetch(
