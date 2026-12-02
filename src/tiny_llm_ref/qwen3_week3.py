@@ -232,11 +232,31 @@ class Qwen3TransformerBlock:
         cache: TinyKvCache,
         mask: mx.array | str | None = None,
     ) -> mx.array:
+        return self._forward(x, offset, cache, mask)
+
+    def _forward(self, x, offset, cache, mask, *, singleton_slot=None):
         r = self.self_attn(self.input_layernorm(x), offset, cache, mask)
         h = x + r
-        r = self.mlp(self.post_attention_layernorm(h))
-        out = h + r
-        return out
+        normalized = self.post_attention_layernorm(h)
+        if (
+            singleton_slot is None
+            or normalized.shape != (5, 1, 2560)
+            or normalized.dtype != mx.bfloat16
+        ):
+            return h + self.mlp(normalized)
+
+        # Keep two adjacent vectors on the MLX affine wide route. Only the
+        # live result is used; attention and the residual remain width five.
+        start = min(singleton_slot, 3)
+        narrowed = self.mlp(normalized[start : start + 2])
+        local_slot = singleton_slot - start
+        live = narrowed[local_slot : local_slot + 1]
+        return h + mx.slice_update(
+            mx.zeros(normalized.shape, dtype=live.dtype),
+            live,
+            start_indices=mx.array([singleton_slot], dtype=mx.int32),
+            axes=(0,),
+        )
 
 
 def is_qwen3_moe_sparse_layer(args: Any, layer_idx: int) -> bool:
@@ -367,9 +387,48 @@ class Qwen3ModelWeek3:
         cache: list[TinyKvCache],
         logits_to_keep: int | None = None,
     ) -> mx.array:
+        return self._forward(inputs, offset, cache, logits_to_keep)
+
+    def _supports_singleton_mlp(self):
+        return (
+            self.num_hidden_layers
+            == len(self.layers_inner)
+            == len(self.page_pools)
+            == 36
+            and self.page_size == 128
+            and mx.__version__ == "0.32.4"
+            and mx.default_device().type == mx.gpu
+            and mx.device_info()["architecture"] == "applegpu_g16s"
+            and self.precision == mx.bfloat16
+            and self.use_mlx_quantized_linear
+            and all(
+                type(layer) is Qwen3TransformerBlock
+                and type(layer.self_attn) is Qwen3MultiHeadAttention
+                and layer.self_attn.use_paged_attention
+                and type(layer.mlp) is Qwen3MLP
+                and (layer.mlp.dim, layer.mlp.hidden_dim) == (2560, 9728)
+                and all(
+                    type(weight) is QuantizedWeights
+                    and weight.use_mlx_quantized_linear
+                    and weight.bits == 4
+                    and weight.group_size == 128
+                    and weight.biases is not None
+                    for weight in (layer.mlp.w_gate, layer.mlp.w_up, layer.mlp.w_down)
+                )
+                for layer in self.layers_inner
+            )
+        )
+
+    def _forward(self, inputs, offset, cache, logits_to_keep, *, singleton_slot=None):
         h = self.embedding(inputs)
-        for layer in range(self.num_hidden_layers):
-            h = self.layers_inner[layer](h, offset, cache[layer], mask="causal")
+        for index in range(self.num_hidden_layers):
+            layer = self.layers_inner[index]
+            if singleton_slot is None:
+                h = layer(h, offset, cache[index], mask="causal")
+            else:
+                h = layer._forward(
+                    h, offset, cache[index], "causal", singleton_slot=singleton_slot
+                )
         if logits_to_keep is not None:
             if logits_to_keep <= 0:
                 raise ValueError("logits_to_keep must be positive")
