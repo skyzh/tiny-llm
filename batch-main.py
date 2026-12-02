@@ -61,6 +61,7 @@ elif args.solution == "tiny_llm_ref" or args.solution == "ref":
     if args.loader == "week3":
         batch_options["_release_snapshot_after_last_lookup"] = True
         batch_options["_use_singleton_mlp"] = True
+        batch_options["_use_leading_four_mlp"] = True
 
 else:
     raise ValueError(f"Solution {args.solution} not supported")
