@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+#include <mutex>
 #include <optional>
 
 #include "mlx/primitives.h"
@@ -220,15 +222,39 @@ private:
     int start_;
 };
 
+class DecodePackTurn {
+public:
+    void retire();
+    void require_active();
+
+private:
+    friend class PagedAttention;
+    std::mutex mutex_;
+    bool retired_ = false;
+    int stream_index_ = -1;
+    int last_layer_ = -1;
+    std::optional<mx::array> key_;
+    std::optional<mx::array> value_;
+};
+
+std::optional<mx::array> paged_attention_with_decode_pack(
+    const mx::array &query, const mx::array &key_root, const mx::array &value_root,
+    const mx::array &block_table, const mx::array &context_lens, float scale,
+    bool is_causal, int pages, int layer, std::shared_ptr<DecodePackTurn> turn);
+
 class PagedAttention : public mx::Primitive {
 public:
     explicit PagedAttention(mx::Stream stream, const float scale, const bool is_causal, const int num_kv_heads,
-                            const int num_heads)
+                            const int num_heads, int pack_pages = 0, int pack_layer = -1,
+                            std::shared_ptr<DecodePackTurn> pack_turn = {})
         : mx::Primitive(stream),
           scale_(scale),
           is_causal_(is_causal),
           num_kv_heads_(num_kv_heads),
-          num_heads_(num_heads) {};
+          num_heads_(num_heads),
+          pack_pages_(pack_pages),
+          pack_layer_(pack_layer),
+          pack_turn_(std::move(pack_turn)) {}
 
     void eval_cpu(const std::vector<mx::array> &inputs, std::vector<mx::array> &outputs) override;
     void eval_gpu(const std::vector<mx::array> &inputs, std::vector<mx::array> &outputs) override;
@@ -245,6 +271,9 @@ private:
     bool is_causal_;
     int num_kv_heads_;
     int num_heads_;
+    int pack_pages_;
+    int pack_layer_;
+    std::shared_ptr<DecodePackTurn> pack_turn_;
 };
 
 }  // namespace tiny_llm_ext_ref

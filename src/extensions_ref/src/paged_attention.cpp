@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -257,6 +258,47 @@ mx::array paged_attention(const mx::array &q, const mx::array &key_pages, const 
                      {q, key_pages, value_pages, block_table, context_lens});
 }
 
+void DecodePackTurn::retire() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    retired_ = true;
+    key_.reset();
+    value_.reset();
+}
+
+void DecodePackTurn::require_active() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (retired_) {
+        throw std::runtime_error("paged_attention: retired decode pack turn");
+    }
+}
+
+std::optional<mx::array> paged_attention_with_decode_pack(
+    const mx::array &q, const mx::array &keys, const mx::array &values,
+    const mx::array &table, const mx::array &lengths, float scale,
+    bool is_causal, int pages, int layer, std::shared_ptr<DecodePackTurn> turn) {
+#ifdef _METAL_
+    const auto stream = mx::to_stream(mx::StreamOrDevice{});
+    if (!turn || layer < 0 || layer >= 36 || stream.device.type != mx::Device::gpu ||
+        !mx::metal::is_available() || std::string_view(mx::version()) != "0.32.4" ||
+        q.shape() != mx::Shape{160, 1, 128} || q.dtype() != mx::bfloat16 ||
+        keys.dtype() != q.dtype() || values.dtype() != q.dtype() || keys.shape() != values.shape() ||
+        keys.ndim() != 4 || keys.shape(1) != 8 || keys.shape(2) != 128 || keys.shape(3) != 128 ||
+        pages <= 0 || pages >= keys.shape(0) || pages > 64 ||
+        table.dtype() != mx::int32 || lengths.dtype() != mx::int32 ||
+        table.ndim() != 2 || table.shape(0) != 5 || table.shape(1) <= 0 || lengths.shape() != mx::Shape{5} ||
+        q.is_tracer() || keys.is_tracer() || values.is_tracer() || table.is_tracer() || lengths.is_tracer() ||
+        std::string_view(mx::metal::device(stream.device).get_architecture()) != "applegpu_g16s") {
+        return std::nullopt;
+    }
+    turn->require_active();
+    return mx::array(q.shape(), q.dtype(),
+                     std::make_shared<PagedAttention>(stream, scale, is_causal, 8, 32, pages, layer, std::move(turn)),
+                     {q, keys, values, table, lengths});
+#else
+    return std::nullopt;
+#endif
+}
+
 void PagedAttention::eval_cpu(const std::vector<mx::array> &inputs, std::vector<mx::array> &outputs) {
     throw std::runtime_error("paged_attention: the course extension is GPU-only");
 }
@@ -292,10 +334,67 @@ void PagedAttention::eval_gpu(const std::vector<mx::array> &inputs, std::vector<
         throw std::runtime_error("paged_attention: head dimension must be in the range [1, 128]");
     }
 
+    std::unique_lock<std::mutex> turn_lock;
+    MTL::CommandBuffer *pack_command = nullptr;
+    if (pack_turn_) {
+        auto &turn = *pack_turn_;
+        turn_lock = std::unique_lock<std::mutex>(turn.mutex_);
+        if (turn.retired_ || pack_layer_ <= turn.last_layer_ ||
+            (turn.stream_index_ >= 0 && turn.stream_index_ != s.index)) {
+            throw std::runtime_error("paged_attention: stale or out-of-order decode pack turn");
+        }
+        if (!compact_binding(key_pages) || !compact_binding(value_pages) ||
+            key_pages.offset() % 16 || value_pages.offset() % 16) {
+            throw std::runtime_error("paged_attention: invalid private decode pack roots");
+        }
+
+        const int words = pack_pages_ * 8 * 128 * 128;
+        if (!turn.key_ || turn.key_->size() < words) {
+            const size_t bytes = static_cast<size_t>(words) * sizeof(uint16_t);
+            auto key = mx::array(mx::allocator::malloc(bytes), mx::Shape{words}, mx::bfloat16);
+            auto value = mx::array(mx::allocator::malloc(bytes), mx::Shape{words}, mx::bfloat16);
+            turn.key_.emplace(std::move(key));
+            turn.value_.emplace(std::move(value));
+        }
+        turn.last_layer_ = pack_layer_;
+        turn.stream_index_ = s.index;
+
+        // A failed graph can lose all of its array descriptors before GPU completion.
+        pack_command = compute_encoder.get_command_buffer();
+        pack_command->addCompletedHandler(
+            [key = turn.key_->data_shared_ptr(), value = turn.value_->data_shared_ptr(),
+             key_source = key_pages.data_shared_ptr(), value_source = value_pages.data_shared_ptr()]
+            (MTL::CommandBuffer *) {});
+        compute_encoder.set_compute_pipeline_state(d.get_kernel("paged_attention_decode_pack_bf16", library));
+        compute_encoder.set_input_array(key_pages, 0);
+        compute_encoder.set_input_array(value_pages, 1);
+        compute_encoder.set_output_array(*turn.key_, 2);
+        compute_encoder.set_output_array(*turn.value_, 3);
+        const uint32_t vectors = words / 8;
+        compute_encoder.set_bytes(vectors, 4);
+        compute_encoder.dispatch_threads(MTL::Size(vectors, 1, 1), MTL::Size(256, 1, 1));
+    }
+
     auto bind_arrays = [&]() {
         compute_encoder.set_input_array(q, 0);
-        compute_encoder.set_input_array(key_pages, 1);
-        compute_encoder.set_input_array(value_pages, 2);
+        if (pack_turn_) {
+            auto &key = *pack_turn_->key_;
+            auto &value = *pack_turn_->value_;
+            auto *reader_command = compute_encoder.get_command_buffer();
+            if (reader_command != pack_command) {
+                reader_command->addCompletedHandler(
+                    [k = key.data_shared_ptr(), v = value.data_shared_ptr()](MTL::CommandBuffer *) {});
+            }
+            compute_encoder.set_input_array(key, 1);
+            compute_encoder.set_input_array(value, 2);
+            // The next encoder's write must wait for this read, including an
+            // encoder that only reads a pair written by an earlier encoder.
+            compute_encoder.register_output_array(key);
+            compute_encoder.register_output_array(value);
+        } else {
+            compute_encoder.set_input_array(key_pages, 1);
+            compute_encoder.set_input_array(value_pages, 2);
+        }
         compute_encoder.set_input_array(block_table, 3);
         compute_encoder.set_input_array(context_lens, 4);
         compute_encoder.set_output_array(out, 5);

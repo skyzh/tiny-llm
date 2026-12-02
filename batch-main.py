@@ -62,6 +62,7 @@ elif args.solution == "tiny_llm_ref" or args.solution == "ref":
         batch_options["_release_snapshot_after_last_lookup"] = True
         batch_options["_use_singleton_mlp"] = True
         batch_options["_use_leading_four_mlp"] = True
+        batch_options["_reuse_decode_packs"] = True
 
 else:
     raise ValueError(f"Solution {args.solution} not supported")

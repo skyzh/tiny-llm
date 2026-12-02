@@ -270,3 +270,179 @@ def test_private_queue_dispatches_and_cleans_up_the_interior_hole(
     )
     assert model.routes[0] == (0, False, False)
     assert all(holder.kv_caches == [None] * 5 for holder in model.holders)
+
+
+def test_cli_readback_failure_retires_decode_pack_with_traceback_held(monkeypatch):
+    from tiny_llm_ref._decode_packs import _decode_pack_turn
+
+    class Pack:
+        retired = False
+
+        def _retire(self):
+            assert not self.retired
+            self.retired = True
+
+    class FailingReadback:
+        def __getitem__(self, index):
+            return self
+
+        def item(self):
+            raise RuntimeError("injected token readback failure")
+
+    monkeypatch.setattr(batch, "_Qwen3ModelWeek3", _Model)
+    monkeypatch.setattr(batch, "_supports_decode_packs", lambda: True)
+    model = _Model()
+    model.precision = mx.bfloat16
+    model.page_size = 128
+    original_step = batch._step
+    failed_pack = Pack()
+    fail = True
+
+    def step(model, inputs, offsets, caches, **kwargs):
+        result = original_step(model, inputs, offsets, caches, **kwargs)
+        turn = _decode_pack_turn.get()
+        if type(caches[0]) is BatchingKvCache:
+            assert turn is not None
+            assert all(holder.max_active_requests == 5 for holder in caches)
+            if fail:
+                turn._native = failed_pack
+                return FailingReadback()
+        else:
+            assert turn is None
+        return result
+
+    def generate():
+        return batch._batch_generate_with_cli_tokenizer(
+            model,
+            _Tokenizer(),
+            ["0", "2", "0"],
+            max_seq_len=9,
+            batch_size=5,
+            prefill_step=128,
+            _reuse_first_page=False,
+            _reuse_decode_packs=True,
+        )
+
+    with mx.stream(mx.cpu):
+        expected = batch.batch_generate(
+            _Model(),
+            _Tokenizer(),
+            ["0", "2", "0"],
+            max_seq_len=9,
+            batch_size=5,
+            prefill_step=128,
+        )
+        monkeypatch.setattr(batch, "_step", step)
+        with pytest.raises(
+            RuntimeError, match="injected token readback failure"
+        ) as error:
+            generate()
+        assert error.value.__traceback__ is not None
+        assert failed_pack.retired and _decode_pack_turn.get() is None
+        assert all(holder.kv_caches == [None] * 5 for holder in model.holders)
+        fail = False
+        assert generate() == expected
+        assert error.value.__traceback__ is not None
+    assert _decode_pack_turn.get() is None
+    assert all(holder.kv_caches == [None] * 5 for holder in model.holders)
+
+
+def test_submitted_pack_fault_with_traceback_and_held_output(monkeypatch):
+    from traceback import extract_tb
+
+    from extensions_ref.tiny_llm_ext_ref import _ext
+    from tiny_llm_ref._decode_packs import _decode_pack_turn, _supports_decode_packs
+
+    if not _supports_decode_packs():
+        pytest.skip("requires the packaged decode pack on MLX 0.32.4 and M4 Pro")
+
+    monkeypatch.setattr(batch, "_Qwen3ModelWeek3", _Model)
+    model = _Model()
+    model.precision = mx.bfloat16
+    model.page_size = 128
+    original_step = batch._step
+    options = dict(max_seq_len=9, batch_size=5, prefill_step=128)
+    prompts = ["0", "2", "0"]
+    held = None
+    failed_owner = None
+    fail = True
+
+    with mx.stream(mx.gpu):
+        query = mx.ones((160, 1, 128), dtype=mx.bfloat16)
+        key = mx.ones((4, 8, 128, 128), dtype=mx.bfloat16)
+        value = key * 2
+        table = mx.array([[0], [1], [2], [-1], [-1]], dtype=mx.int32)
+        lengths = mx.array([11, 39, 128, 0, 0], dtype=mx.int32)
+        scale = 128**-0.5
+        expected_output = _ext.paged_attention(
+            query,
+            mx.contiguous(key[:3]),
+            mx.contiguous(value[:3]),
+            table,
+            lengths,
+            scale,
+            True,
+            8,
+            32,
+        )
+        mx.eval(expected_output)
+        expected = batch.batch_generate(_Model(), _Tokenizer(), prompts, **options)
+
+        def pack(q, owner):
+            return _ext._paged_attention_with_decode_pack(
+                q, key, value, table, lengths, scale, True, 3, 0, owner
+            )
+
+        def step(model, inputs, offsets, caches, **flags):
+            nonlocal held, failed_owner
+            tokens = original_step(model, inputs, offsets, caches, **flags)
+            if type(caches[0]) is not BatchingKvCache:
+                for cache in caches:
+                    cache.page_ids.append(cache.pool.allocate_page())
+                    cache.page_lens.append(1)
+                return tokens
+            turn = _decode_pack_turn.get()
+            owner = _ext._new_decode_pack_turn()
+            turn._native = owner
+            output = pack(query, owner)
+            if fail:
+                assert all(pool.used_page_ids for pool in model.page_pools)
+                held, failed_owner = output, owner
+                # A dependent reader with a duplicate layer fails during lazy
+                # scalar evaluation after the first pack and reader are encoded.
+                return mx.argmax(pack(held, owner).reshape(5, -1), axis=1)
+            return mx.where(mx.all(mx.isfinite(output)), tokens, mx.zeros_like(tokens))
+
+        def generate():
+            return batch._batch_generate_with_cli_tokenizer(
+                model,
+                _Tokenizer(),
+                prompts,
+                **options,
+                _reuse_first_page=False,
+                _reuse_decode_packs=True,
+            )
+
+        monkeypatch.setattr(batch, "_step", step)
+        with pytest.raises(RuntimeError, match="stale or out-of-order") as error:
+            generate()
+        traceback = error.value.__traceback__
+        assert any(
+            frame.name == "_batch_generate" and "next_tokens[i].item()" in frame.line
+            for frame in extract_tb(traceback)
+        )
+        assert _decode_pack_turn.get() is None
+        assert all(holder.kv_caches == [None] * 5 for holder in model.holders)
+        assert all(not pool.used_page_ids for pool in model.page_pools)
+        with pytest.raises(RuntimeError, match="retired decode pack turn"):
+            pack(query, failed_owner)
+
+        fail = False
+        assert generate() == expected
+        assert error.value.__traceback__ is traceback
+        assert mx.array_equal(
+            held.view(mx.uint16), expected_output.view(mx.uint16)
+        ).item()
+        assert _decode_pack_turn.get() is None
+        assert all(holder.kv_caches == [None] * 5 for holder in model.holders)
+        assert all(not pool.used_page_ids for pool in model.page_pools)

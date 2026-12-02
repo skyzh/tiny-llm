@@ -676,3 +676,17 @@ template <typename T>
 
 instantiate_kernel("paged_attention_scalar_f32", paged_attention_scalar, float);
 instantiate_kernel("paged_attention_scalar_bf16", paged_attention_scalar, bfloat16_t);
+
+// Pack the two zero-origin BF16 page planes together, eight words per vector.
+kernel void paged_attention_decode_pack_bf16(
+    device const uint4 *keys [[buffer(0)]],
+    device const uint4 *values [[buffer(1)]],
+    device uint4 *packed_keys [[buffer(2)]],
+    device uint4 *packed_values [[buffer(3)]],
+    constant const uint &vectors [[buffer(4)]],
+    uint index [[thread_position_in_grid]]) {
+    if (index < vectors) {
+        packed_keys[index] = keys[index];
+        packed_values[index] = values[index];
+    }
+}

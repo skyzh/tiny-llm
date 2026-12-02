@@ -3,6 +3,7 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/vector.h>
 
 #include "mlx/transforms.h"
@@ -15,6 +16,13 @@ using namespace nb::literals;
 
 NB_MODULE(_ext, m) {
     m.doc() = "tiny-llm extensions for MLX";
+
+    nb::class_<tiny_llm_ext_ref::DecodePackTurn>(m, "_DecodePackTurn")
+        .def("_retire", &tiny_llm_ext_ref::DecodePackTurn::retire);
+    m.def("_new_decode_pack_turn", [] { return std::make_shared<tiny_llm_ext_ref::DecodePackTurn>(); });
+    m.def("_paged_attention_with_decode_pack", &tiny_llm_ext_ref::paged_attention_with_decode_pack,
+          "query"_a, "key_root"_a, "value_root"_a, "block_table"_a, "context_lens"_a,
+          "scale"_a, "is_causal"_a, "pages"_a, "layer"_a, "turn"_a);
 
     m.def("load_library", &tiny_llm_ext_ref::load_library, "path"_a);
     m.def("_try_week1_sampled_head", &tiny_llm_ext_ref::try_week1_sampled_head, "normalized"_a, "weight"_a,

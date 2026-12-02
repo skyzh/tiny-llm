@@ -95,6 +95,23 @@ def paged_attention(
     Week 3 Day 4 handles both float32 and BF16 long prefill; Day 5 can replace
     that internal schedule without changing this public boundary.
     """
+    return _paged_attention(
+        query, key_pages, value_pages, block_table, context_lens, page_size, scale, mask
+    )
+
+
+def _paged_attention(
+    query,
+    key_pages,
+    value_pages,
+    block_table,
+    context_lens,
+    page_size,
+    scale,
+    mask,
+    *,
+    decode_pack=None,
+):
     if isinstance(mask, mx.array):
         raise NotImplementedError("Paged attention only supports mask=None or causal")
     if mask is not None and mask != "causal":
@@ -171,23 +188,36 @@ def paged_attention(
             )
 
     query = mx.contiguous(query.reshape(B * H_q, L, D))
-    key_pages = mx.contiguous(key_pages)
-    value_pages = mx.contiguous(value_pages)
     block_table = mx.contiguous(block_table)
     context_lens = mx.contiguous(context_lens)
     is_causal = mask == "causal"
-
-    result = tiny_llm_ext_ref.paged_attention(
-        query,
-        key_pages,
-        value_pages,
-        block_table,
-        context_lens,
-        factor,
-        is_causal=is_causal,
-        num_kv_heads=H,
-        num_heads=H_q,
-    )
+    result = None
+    if decode_pack is not None:
+        key_root, value_root, layer, turn = decode_pack
+        result = tiny_llm_ext_ref._ext._paged_attention_with_decode_pack(
+            query,
+            key_root,
+            value_root,
+            block_table,
+            context_lens,
+            factor,
+            is_causal,
+            num_physical_pages,
+            layer,
+            turn,
+        )
+    if result is None:
+        result = tiny_llm_ext_ref.paged_attention(
+            query,
+            mx.contiguous(key_pages),
+            mx.contiguous(value_pages),
+            block_table,
+            context_lens,
+            factor,
+            is_causal=is_causal,
+            num_kv_heads=H,
+            num_heads=H_q,
+        )
     return mx.contiguous(result.reshape(B, H_q, L, D))
 
 
