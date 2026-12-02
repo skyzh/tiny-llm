@@ -4,14 +4,44 @@ from datetime import datetime
 
 from ._prefix_page import _FirstPageCopy
 from .kv_cache import BatchingKvCache
+from .paged_kv_cache import TinyKvPagedCache as _TinyKvPagedCache
+from .qwen3_week3 import Qwen3ModelWeek3 as _Qwen3ModelWeek3
 
 
-def _step(model, y, offsets, kv_cache):
-    logits = model(y, offsets, kv_cache, logits_to_keep=1)
+def _step(model, y, offsets, kv_cache, *, singleton_slot=None):
+    if singleton_slot is None:
+        logits = model(y, offsets, kv_cache, logits_to_keep=1)
+    else:
+        logits = model._forward(
+            y, offsets, kv_cache, logits_to_keep=1, singleton_slot=singleton_slot
+        )
     logits = logits[:, -1, :]
     logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
     y = mx.argmax(logprobs, axis=-1)
     return y
+
+
+def _pick_singleton_mlp_slot(model, offsets, caches):
+    live = [slot for slot, offset in enumerate(offsets) if offset > 0]
+    if len(live) != 1:
+        return None
+    slot = live[0]
+    if any(offset != 0 for i, offset in enumerate(offsets) if i != slot):
+        return None
+
+    for cache, pool in zip(caches, model.page_pools, strict=True):
+        if type(cache) is not BatchingKvCache or cache.max_active_requests != 5:
+            return None
+        entries = cache.kv_caches
+        entry = entries[slot]
+        if (
+            type(entry) is not _TinyKvPagedCache
+            or entry.pool is not pool
+            or entry.offset != offsets[slot]
+            or any(owner is not None for i, owner in enumerate(entries) if i != slot)
+        ):
+            return None
+    return slot
 
 
 class Request:
@@ -174,6 +204,7 @@ def _batch_generate_with_cli_tokenizer(
     prefill_step,
     _reuse_first_page=True,
     _release_snapshot_after_last_lookup=False,
+    _use_singleton_mlp=False,
 ):
     """Run the reference CLI queue with its freshly loaded tokenizer.
 
@@ -194,6 +225,12 @@ def _batch_generate_with_cli_tokenizer(
             _CliRequest,
             prefix_copy=prefix_copy,
             release_snapshot_after_last_lookup=_release_snapshot_after_last_lookup,
+            use_singleton_mlp=(
+                _use_singleton_mlp
+                and batch_size == 5
+                and type(model) is _Qwen3ModelWeek3
+                and model._supports_singleton_mlp()
+            ),
         )
     finally:
         if prefix_copy is not None:
@@ -211,6 +248,7 @@ def _batch_generate(
     *,
     prefix_copy=None,
     release_snapshot_after_last_lookup=False,
+    use_singleton_mlp=False,
 ):
     if max_seq_len <= 0:
         raise ValueError("max_seq_len must be positive")
@@ -326,9 +364,18 @@ def _batch_generate(
                         offsets.append(0)
                 next_tokens = mx.array(next_tokens)
                 # decode
-                next_tokens = _step(
-                    model, next_tokens.reshape(-1, 1), offsets, kv_cache
+                inputs = next_tokens.reshape(-1, 1)
+                singleton_slot = (
+                    _pick_singleton_mlp_slot(model, offsets, kv_cache)
+                    if use_singleton_mlp
+                    else None
                 )
+                if singleton_slot is None:
+                    next_tokens = _step(model, inputs, offsets, kv_cache)
+                else:
+                    next_tokens = _step(
+                        model, inputs, offsets, kv_cache, singleton_slot=singleton_slot
+                    )
                 for i in range(batch_size):
                     req = decode_requests[i]
                     if req is not None:
