@@ -634,7 +634,9 @@ free. Showing that it fits more requests at once would take a separate run
 with memory capped. Day 5 speeds up long prefill while still reading pages,
 rather than going back to dense tensors.
 
-Use the paired serving runner rather than a preallocated static request:
+Use the paired serving runner with the optional Qwen3-4B weights from
+[Setup](./setup.md#download-the-model-parameters). The offline command requires
+those weights in your local cache.
 
 ```bash
 week3_result_root="$HOME/tiny-llm-week3-results"
@@ -651,15 +653,15 @@ pdm run bench-serving-progression --solution tiny_llm --offline --repeats 4 \
 
 This compares three versions of your server: Week 2's dense batching, Day
 3's paged storage (which still gathers pages back into dense tensors), and
-today's direct paged attention. All three send projections to MLX in the
-same way; they differ only in how K/V is stored and read. The runner resets
+today's direct paged attention. All three use your Week 2 packed W4
+projections. They differ in how K/V is stored and read. The runner resets
 page capacity after warmup and reports prefill, output and decode throughput,
 peak K/V bytes, bytes copied, page reuse, and space left unused in partly
 filled last pages. It writes a new JSON file. To compare with the reference
 solution, rerun with `--solution ref` and a different file name.
 
-In an earlier run, made before Week 2 was rebuilt, the direct path's medians
-over four processes were 672.68 prefill tok/s, 46.36 output tok/s, 105.01
+In an earlier run, all three versions used MLX projections. The direct
+path's medians over four processes were 672.68 prefill tok/s, 46.36 output tok/s, 105.01
 decode tok/s, and 0.618 requests/s. Its decode calls took
 28.97/36.78/63.04 ms at median/p95/max; the gaps between decode steps, which
 include any scheduler and prefill work in between, were

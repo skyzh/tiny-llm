@@ -86,10 +86,16 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="run the Week 3 Day 4 dense-gather compatibility checkpoint",
     )
-    parser.add_argument(
+    projection_mode = parser.add_mutually_exclusive_group()
+    projection_mode.add_argument(
         "--week3-inherit-course-projections",
         action="store_true",
-        help="benchmark the pre-seam Week 3 projection stack as an ablation",
+        help="use the default Week 2 course projections for Week 3",
+    )
+    projection_mode.add_argument(
+        "--week3-mlx-projections",
+        action="store_true",
+        help="explicit comparison with MLX quantized projections",
     )
     parser.add_argument(
         "--week2-checkpoint",
@@ -187,11 +193,11 @@ def validate_args(args: argparse.Namespace) -> None:
         )
     if args.disable_paged_attention and args.loader != "week3":
         raise ValueError("--disable-paged-attention requires --loader week3")
-    if args.week3_inherit_course_projections and not (
+    if (args.week3_inherit_course_projections or args.week3_mlx_projections) and not (
         args.loader == "week3" or (args.loader == "week2" and args.batch_decode)
     ):
         raise ValueError(
-            "--week3-inherit-course-projections requires a Week 3 model or "
+            "Week 3 projection options require a Week 3 model or "
             "the Week 3 batch scheduler"
         )
 
@@ -674,14 +680,14 @@ def main() -> None:
                 dispatch_kwargs[
                     "enable_paged_attention"
                 ] = not args.disable_paged_attention
-                dispatch_kwargs[
-                    "use_mlx_quantized_linear"
-                ] = not args.week3_inherit_course_projections
             elif args.loader == "week2" and args.week2_checkpoint is not None:
                 dispatch_kwargs["checkpoint"] = args.week2_checkpoint
+            if args.week3_mlx_projections:
+                dispatch_kwargs["use_mlx_quantized_linear"] = True
             if (
                 args.loader == "week2"
                 and args.batch_decode
+                and not args.week3_mlx_projections
                 and not args.week3_inherit_course_projections
             ):
                 model = models.dispatch_week3_batch_model(model_name, mlx_model)

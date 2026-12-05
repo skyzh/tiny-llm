@@ -232,7 +232,9 @@ with Day 4's kernel on the same long BF16 prompts, changing nothing else. The
 runs below measure the whole server, so they cannot show what today's kernel
 alone gained.
 
-Run the whole-server check on your solution:
+Run the whole-server check on your solution. Both offline benchmarks below
+require the optional Qwen3-4B weights in your local cache. Download them with
+the command in [Setup](./setup.md#download-the-model-parameters) first.
 
 ```bash
 week3_result_root="$HOME/tiny-llm-week3-results"
@@ -296,8 +298,8 @@ a total peak. These are results for the whole server, so they mix paging,
 direct decode, allocation and scheduling; none of it is today's prefill kernel
 alone.
 
-A second check runs one long 8,192-token prompt through the Week 2 model, the
-Week 3 model and MLX. It also measures the whole model, with one request and
+With the same cached Qwen3-4B weights, a second check runs one long
+8,192-token prompt through the Week 2 model, the Week 3 model and MLX. It also measures the whole model, with one request and
 no pages being reused, so it says nothing about the scheduler or about
 today's kernel alone:
 
