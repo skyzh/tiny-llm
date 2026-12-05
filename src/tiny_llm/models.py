@@ -19,5 +19,5 @@ def dispatch_model(model_name: str, mlx_model, week: int, **kwargs):
 
 
 def dispatch_week3_batch_model(model_name: str, mlx_model):
-    """Build the dense-cache Week 3 scheduler model with MLX projections."""
+    """Reuse the completed Week 2 model for dense-cache batching."""
     pass

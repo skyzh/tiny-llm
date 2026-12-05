@@ -112,15 +112,20 @@ class RequestMetricsTests(unittest.TestCase):
             self.assertEqual(events, [expected, "release"])
 
     def test_real_main_routes_capacity_and_saves_worker_allocation(self):
-        for solution, loader, checkpoint, expected in (
-            ("ref", "week2", "capacity-cache", None),
-            ("tiny_llm", "week2", "kv-cache", None),
-            ("ref", "week2", None, None),
-            ("ref", "week3", None, None),
-            ("ref", "week1", None, "other"),
-            ("mlx", "week2", None, "other"),
+        for solution, loader, checkpoint, expected, mlx_comparison in (
+            ("ref", "week2", "capacity-cache", None, False),
+            ("tiny_llm", "week2", "kv-cache", None, False),
+            ("ref", "week2", None, None, False),
+            ("ref", "week3", None, None, False),
+            ("tiny_llm", "week3", None, None, False),
+            ("ref", "week3", None, None, True),
+            ("ref", "week1", None, "other", False),
+            ("mlx", "week2", None, "other", False),
         ):
-            with self.subTest(solution=solution, loader=loader, checkpoint=checkpoint):
+            with self.subTest(
+                solution=solution, loader=loader, checkpoint=checkpoint,
+                mlx_comparison=mlx_comparison,
+            ):
                 namespace = worker_definitions()
                 output = TextOutput()
                 args = SimpleNamespace(
@@ -133,7 +138,7 @@ class RequestMetricsTests(unittest.TestCase):
                     seed=0,
                     batch_decode=False,
                     disable_paged_attention=False,
-                    week3_inherit_course_projections=False,
+                    week3_mlx_projections=mlx_comparison,
                     num_seqs=1,
                     warmup=0,
                     min_input_len=128,
@@ -160,7 +165,13 @@ class RequestMetricsTests(unittest.TestCase):
                 )
                 ticks = iter([1.0, 2.0])
                 model = SimpleNamespace(args=SimpleNamespace(vocab_size=1024))
-                models = SimpleNamespace(dispatch_model=lambda *a, **kw: model)
+                dispatch_options = []
+
+                def dispatch(*args, **options):
+                    dispatch_options.append(options)
+                    return model
+
+                models = SimpleNamespace(dispatch_model=dispatch)
                 namespace.update(
                     parse_args=lambda: args,
                     validate_args=lambda args: None,
@@ -193,6 +204,11 @@ class RequestMetricsTests(unittest.TestCase):
                 )
                 with contextlib.redirect_stdout(io.StringIO()):
                     namespace["main"]()
+                if loader == "week3":
+                    self.assertEqual(
+                        dispatch_options[0].get("use_mlx_quantized_linear", False),
+                        mlx_comparison,
+                    )
                 if expected == "other":
                     self.assertNotIn("cache_capacity", calls[0])
                 else:

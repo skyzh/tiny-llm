@@ -124,7 +124,7 @@ def main() -> None:
             ("seam", "inherited", "inherited", "seam"),
             start=1,
         ):
-            extra = [] if mode == "seam" else ["--week3-inherit-course-projections"]
+            extra = ["--week3-mlx-projections"] if mode == "seam" else []
             label = f"chunked-{step}-{sequence:02d}-{mode}"
             payload = run(
                 label,
@@ -179,7 +179,7 @@ def main() -> None:
             extra = []
         else:
             solution = "ref"
-            extra = [] if mode == "seam" else ["--week3-inherit-course-projections"]
+            extra = ["--week3-mlx-projections"] if mode == "seam" else []
         label = f"day3-{sequence:02d}-{mode}"
         payload = run(
             label,
@@ -224,7 +224,7 @@ def main() -> None:
         ("seam", "inherited", "inherited", "seam"),
         start=1,
     ):
-        extra = [] if mode == "seam" else ["--week3-inherit-course-projections"]
+        extra = ["--week3-mlx-projections"] if mode == "seam" else []
         label = f"serving-{sequence:02d}-{mode}"
         payload = run(
             label,

@@ -224,16 +224,17 @@ extension function.
 
 The Week 3 model should use the tiled paged path automatically for supported
 long prefills. Short queries continue through the vector paged-decode schedule.
-Neither path gathers a dense K/V tensor. Your Week 3 model sends its
-projections to MLX, while its cache, paged attention, batching and scheduling
-are yours, so it is not the same as the full-MLX baseline.
+Neither path gathers a dense K/V tensor. The model uses your Week 2 packed
+projection kernels.
 
 The course does not yet have a benchmark that compares today's tiled schedule
 with Day 4's kernel on the same long BF16 prompts, changing nothing else. The
 runs below measure the whole server, so they cannot show what today's kernel
 alone gained.
 
-Run the whole-server check on your solution:
+Run the whole-server check on your solution. Both offline benchmarks below
+require the optional Qwen3-4B weights in your local cache. Download them with
+the command in [Setup](./setup.md#download-the-model-parameters) first.
 
 ```bash
 week3_result_root="$HOME/tiny-llm-week3-results"
@@ -251,23 +252,18 @@ pdm run bench-serving-progression --solution tiny_llm --offline --repeats 4 \
 This writes a new JSON file. To compare with the reference solution, rerun the
 same flags with `--solution ref` and a different file name.
 
-When you compare with `--solution ref` on Qwen3-4B, note that the reference
-has one extra MLP schedule. For a supported 256-token BF16 prefill chunk,
-its gate, up and down projections reuse each W4 weight tile across 64 rows
-instead of 32, using the same cooperative matrix code as Week 2. Decode,
-shorter last chunks and other model sizes, including the 0.6B model, take
-the ordinary path. Pass `use_mlp_prefill64=False` to the reference model to
-turn it off for a matched comparison. Your starter's constructors accept
-the same flag so shared callers work; you can ignore it.
+The current `--solution ref` uses the Week 2 packed W4 projections and
+bypasses the experimental MLP schedule below.
 
-How much does the schedule help? On one M4 Pro with Qwen3-4B, with a fixed
+An earlier reference build used MLX for its ordinary projections and tried a
+course-owned MLP schedule for supported 256-token BF16 prefill chunks. Its
+gate, up and down projections reused each W4 weight tile across 64 rows
+instead of 32. On one M4 Pro with Qwen3-4B, with a fixed
 queue of eight prompts (8,417 prompt tokens in total) prefilled in 256-token
 chunks, whole-queue throughput was 2.38% higher with one decode slot and
 3.02% higher with four than in the previous version of the server, built
 before this schedule and the shared matrix-helper change that came with it.
-That compares two complete builds; turning `use_mlp_prefill64` off within one
-build is a separate comparison, not these numbers. Those are
-medians over six paired runs each; five of the six one-slot pairs and all six
+The comparison covers two historical builds. The results are medians over six paired runs each; five of the six one-slot pairs and all six
 four-slot pairs favored the schedule. Peak MLX allocation did not change, and
 in a separate check on a 640-token prompt the logits and K/V matched the
 previous version exactly. The measurement covers the whole queue, not the time to each request's first token, and it is
@@ -302,8 +298,8 @@ a total peak. These are results for the whole server, so they mix paging,
 direct decode, allocation and scheduling; none of it is today's prefill kernel
 alone.
 
-A second check runs one long 8,192-token prompt through the Week 2 model, the
-Week 3 model and MLX. It also measures the whole model, with one request and
+With the same cached Qwen3-4B weights, a second check runs one long
+8,192-token prompt through the Week 2 model, the Week 3 model and MLX. It also measures the whole model, with one request and
 no pages being reused, so it says nothing about the scheduler or about
 today's kernel alone:
 

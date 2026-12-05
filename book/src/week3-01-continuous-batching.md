@@ -12,10 +12,7 @@ own dense K/V cache. Today you write four things around them:
 
 - `BatchingKvCache`, which lines up several requests' caches into one batch
   and builds the matching mask;
-- a switch that sends the model's quantized projections to MLX for Week 3
-  (`mlx_quantized_linear`, a per-weight selector, and the
-  `dispatch_week3_batch_model` factory), and passes that selector through
-  `Qwen3ModelWeek2`;
+- the `dispatch_week3_batch_model` factory, which reuses your Week 2 model;
 - `Request.try_prefill`; and
 - the loop in `batch_generate` that admits requests, decodes them together
   and retires finished ones.
@@ -108,37 +105,19 @@ You can verify your solution by running:
 pdm run test --week 3 --day 1 -- -k task_2
 ```
 
-## Task 3: Send Projections to MLX
+## Task 3: Reuse the Week 2 Model
 
 ```
-src/tiny_llm/quantize.py::mlx_quantized_linear
-src/tiny_llm/qwen3_week2.py::Qwen3ModelWeek2.__init__
 src/tiny_llm/models.py::dispatch_week3_batch_model
 ```
 
-Your Week 2 model runs its quantized projections on the kernels you wrote in
-[Week 2](./week2-04-simd-matrix-prefill.md). Week 3 is about serving, not
-projection kernels, so its model sends those projections to MLX instead.
-Otherwise every cache and scheduler measurement this week would also carry
-the remaining cost of the teaching kernels.
+Implement the factory by calling `dispatch_model` for Week 2 with its
+default checkpoint. Keep the packed projection kernels you built in
+[Week 2](./week2-04-simd-matrix-prefill.md).
 
-Add a per-weight `use_mlx_quantized_linear` selector whose default remains
-`False`, preserving every Week 2 checkpoint. When selected,
-`quantized_linear` should call `mx.quantized_matmul` with the same packed
-weight, scales, biases, group size, bits, and transposed-weight convention.
-Then implement `dispatch_week3_batch_model`, the factory that builds the
-Week 3 model: the completed dense-cache Week 2 model with that selector
-enabled.
-
-Call this batch-ready model with several requests, one offset per batch
-element, and the mask returned by `BatchingKvCache`. Try requests joining and
-leaving at different positions. Only the quantized projections go to MLX;
-normalization, RoPE, activation, attention, cache state, and scheduling stay
-in your solution. The model does not know about requests: which request owns
-which slot, and when it joins or leaves, belong to the cache and the
-scheduler.
-
-Verify the MLX projections and the factory with:
+Call this model with several requests, one offset per batch element, and the
+mask returned by `BatchingKvCache`. Try requests joining and leaving at
+different positions. Slot ownership belongs to the cache and scheduler.
 
 ```bash
 pdm run test --week 3 --day 1 -- -k task_3

@@ -306,7 +306,7 @@ class Qwen3ModelWeek3:
         mlx_model: Any,
         page_size: int = 128,
         enable_paged_attention: bool = True,
-        use_mlx_quantized_linear: bool = True,
+        use_mlx_quantized_linear: bool = False,
         use_mlp_prefill64: bool = True,
     ):
         self.num_hidden_layers = mlx_model.args.num_hidden_layers
@@ -321,10 +321,7 @@ class Qwen3ModelWeek3:
         ]
         precision = mx.bfloat16
         self.precision = precision
-        # Dense Week 3 keeps the course-owned cache, attention, normalization,
-        # activation, and scheduler paths, but no longer inherits Week 2's
-        # teaching-oriented projection kernels. The optional MoE path retains
-        # its separately taught router/expert projection contract.
+        # Keep the MLX comparison control limited to dense models.
         self.use_mlx_quantized_linear = use_mlx_quantized_linear and not getattr(
             mlx_model.args, "num_experts", 0
         )

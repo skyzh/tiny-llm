@@ -437,8 +437,7 @@ from Day 1:
   residual connections, and the attention and MLP calls. Forward
   `use_paged_attention` to the attention layer.
 - `Qwen3ModelWeek3.__init__`: load every projection, the embedding, and any
-  separate `lm_head` with `QuantizedWeights.from_mlx_layer(...)`, passing the
-  constructor's `use_mlx_quantized_linear` through. Build one block per layer
+  separate `lm_head` with `QuantizedWeights.from_mlx_layer(...)`. Build one block per layer
   with `use_paged_attention=enable_paged_attention`.
 - `Qwen3ModelWeek3.__call__`: the embedding lookup, the layers with a causal
   mask, `logits_to_keep`, the final norm, and the tied or separate output
@@ -447,11 +446,7 @@ from Day 1:
 A dense model uses `Qwen3MLP` in every layer. `is_qwen3_moe_sparse_layer` and
 `Moe` belong to the optional Day 6 chapter.
 
-Keep Day 1's projection setup: `use_mlx_quantized_linear=True` is the dense
-Week 3 default, so dense-model projections run through `mx.quantized_matmul`,
-while embedding, normalization, activation, RoPE, cache, and attention stay
-your own code. The optional MoE chapter keeps its own router and expert
-projection rules; this default does not extend to them.
+Keep using the Week 2 packed projection kernels for the dense model.
 
 **Then add the paging changes:**
 
