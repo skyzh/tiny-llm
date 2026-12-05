@@ -224,9 +224,8 @@ extension function.
 
 The Week 3 model should use the tiled paged path automatically for supported
 long prefills. Short queries continue through the vector paged-decode schedule.
-Neither path gathers a dense K/V tensor. Your Week 3 model sends its
-projections to MLX, while its cache, paged attention, batching and scheduling
-are yours, so it is not the same as the full-MLX baseline.
+Neither path gathers a dense K/V tensor. The model uses your Week 2 packed
+projection kernels.
 
 The course does not yet have a benchmark that compares today's tiled schedule
 with Day 4's kernel on the same long BF16 prompts, changing nothing else. The

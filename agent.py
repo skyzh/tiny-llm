@@ -38,7 +38,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="pre-created disposable workspace containing no secrets",
     )
     parser.add_argument("--model", default="qwen3-4b")
-    parser.add_argument("--device", choices=["cpu", "gpu"], default="gpu")
+    parser.add_argument("--device", choices=["gpu"], default="gpu", help="Week 2 kernels require Metal")
     parser.add_argument("--enable-thinking", action="store_true")
     parser.add_argument("--max-steps", type=int, default=8)
     parser.add_argument("--max-tokens", type=int, default=256)
@@ -123,19 +123,14 @@ def cached_model_path(parser, model_name):
         )
 
 
-def load_week_two(parser, models, model_name, model_path, device):
+def load_week_two(parser, models, model_name, model_path):
     from mlx_lm import load
 
     try:
         loaded, tokenizer = load(
             model_path, tokenizer_config={"trust_remote_code": False}
         )
-        options = (
-            {"checkpoint": "packed-weights", "use_mlx_quantized_linear": True}
-            if device == "cpu"
-            else {}
-        )
-        return models.dispatch_model(model_name, loaded, week=2, **options), tokenizer
+        return models.dispatch_model(model_name, loaded, week=2), tokenizer
     except Exception as error:
         parser.exit(
             1, f"error: could not load the Week 2 model {model_name}: {error}\n"
@@ -156,10 +151,8 @@ def run_interactive(parser, args, agent, models, task, workspace, log_path):
 
         model_path = cached_model_path(parser, model_name)
 
-    with mx.stream(mx.gpu if args.device == "gpu" else mx.cpu):
-        model, tokenizer = load_week_two(
-            parser, models, model_name, model_path, args.device
-        )
+    with mx.stream(mx.gpu):
+        model, tokenizer = load_week_two(parser, models, model_name, model_path)
 
         def generate(messages):
             if args.inspect_fixture:
@@ -216,7 +209,7 @@ def run_live(parser):
         parser.exit(1, "error: complete Setup and run `pdm run build-ext-ref` first.\n")
 
     with mx.stream(mx.gpu):
-        model, tokenizer = load_week_two(parser, models, model_name, model_path, "gpu")
+        model, tokenizer = load_week_two(parser, models, model_name, model_path)
         print("model> " + model_name)
         print("backend> Week 2 reference")
         try:

@@ -36,18 +36,10 @@ which needs to rewind the cache exactly when a guess is rejected, and needs
 the page-aware attention path for queries longer than one token to check
 several guesses at once.
 
-## One Change to the Model
+## Build on Week 2
 
-Week 3 is about the serving system, not the projection kernels. From Day 1 on,
-the Week 3 model sends its quantized projections to MLX's own
-`mx.quantized_matmul` instead of your Week 2 kernels. Everything else stays
-yours: normalization, activation, RoPE, the cache, attention, paging and the
-scheduler. Your Week 2 checkpoints keep working unchanged. Day 1 shows the
-switch.
-
-Without it, every scheduler and cache measurement in Week 3 would also carry
-the remaining cost of the teaching kernels, and that cost would hide the
-effects you are trying to see.
+The dense scheduler reuses the completed Week 2 model. When you add paging,
+keep using the Week 2 packed W4 projections for the paged model.
 
 ## What Paging Buys, and What It Costs
 

@@ -286,14 +286,14 @@ def _tiny_batch_forward(model):
     return model(inputs=inputs, offset=offsets, cache=cache, logits_to_keep=1)
 
 
-def test_task_3_week3_batch_factory_returns_numerically_valid_model():
-    mx.random.seed(7)
-    mlx_model = tiny_qwen3_mlx_model()
+def test_task_3_week3_batch_factory_uses_week2_projections(monkeypatch):
+    def reject_mlx_projection(*args, **kwargs):
+        pytest.fail("the Week 3 scheduler must use the Week 2 projection kernels")
+
+    mlx_model = tiny_qwen3_mlx_model(seed=7)
+    monkeypatch.setattr(mx, "quantized_matmul", reject_mlx_projection)
     factory_model = model_dispatch.dispatch_week3_batch_model("qwen3-0.6b", mlx_model)
-    equivalent_model = Qwen3ModelWeek2(
-        mlx_model,
-        use_mlx_quantized_linear=True,
-    )
+    equivalent_model = Qwen3ModelWeek2(mlx_model)
 
     factory_logits = _tiny_batch_forward(factory_model)
     expected_logits = _tiny_batch_forward(equivalent_model)

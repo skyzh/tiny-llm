@@ -43,9 +43,8 @@ def _backend(monkeypatch, model_path, responses):
             return json.dumps(next(responses))
 
     class WeekTwo:
-        def __init__(self, weights, *, checkpoint, use_mlx_quantized_linear):
+        def __init__(self, weights):
             assert weights is loaded_weights
-            assert checkpoint == "packed-weights" and use_mlx_quantized_linear
 
         def create_kv_cache(self):
             cache = TinyKvFullCache()
@@ -86,7 +85,7 @@ def _backend(monkeypatch, model_path, responses):
 
 
 def _options():
-    return ["--model", "qwen3-0.6b", "--device", "cpu"]
+    return ["--model", "qwen3-0.6b"]
 
 
 @pytest.mark.parametrize("inspect", [True, False])
