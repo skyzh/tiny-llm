@@ -307,37 +307,6 @@ def test_task_3_week3_batch_factory_uses_week2_projections(monkeypatch):
     )
 
 
-def test_task_3_mlx_projection_selector_matches_public_equation_with_bias():
-    mx.random.seed(11)
-    dense_weight = mx.random.normal((4, 32), dtype=mx.float32)
-    packed, scales, biases = mx.quantize(dense_weight, group_size=32, bits=4)
-    weights = QuantizedWeights(
-        scales=scales,
-        biases=biases,
-        group_size=32,
-        bits=4,
-        weight=packed,
-        use_mlx_quantized_linear=True,
-    )
-    x = mx.random.normal((2, 32), dtype=mx.float32)
-    output_bias = mx.array([0.5, -1.0, 1.5, -2.0], dtype=mx.float32)
-    expected = (
-        mx.quantized_matmul(
-            x,
-            packed,
-            scales=scales,
-            biases=biases,
-            transpose=True,
-            group_size=32,
-            bits=4,
-        )
-        + output_bias
-    )
-
-    assert_allclose(mlx_quantized_linear(x, weights, output_bias), expected, mx.float32)
-    assert_allclose(quantized_linear(x, weights, output_bias), expected, mx.float32)
-
-
 class SchedulerFakeDetokenizer:
     def __init__(self, _):
         self.text = ""

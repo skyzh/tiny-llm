@@ -7,7 +7,12 @@ import pytest
 
 from tiny_llm_ref.attention import scaled_dot_product_attention_grouped
 from tiny_llm_ref.qwen3_week2 import Qwen3ModelWeek2
-from tiny_llm_ref.quantize import quantized_matmul
+from tiny_llm_ref.quantize import (
+    QuantizedWeights,
+    mlx_quantized_linear,
+    quantized_linear,
+    quantized_matmul,
+)
 from tiny_llm_ref.week2_kernels import (
     FastRMSNorm,
     FastRoPE,
@@ -103,3 +108,34 @@ def test_selected_default_and_teaching_checkpoint_keep_cached_decode_outputs():
         expected = teaching(tokens, offset, expected_cache, logits_to_keep=1)
         assert_allclose(actual, expected, mx.bfloat16, atol=0.75, rtol=0.05)
         tokens = mx.array([[13]], dtype=mx.int32)
+
+
+def test_mlx_projection_selector_matches_public_equation_with_bias():
+    mx.random.seed(11)
+    dense_weight = mx.random.normal((4, 32), dtype=mx.float32)
+    packed, scales, biases = mx.quantize(dense_weight, group_size=32, bits=4)
+    weights = QuantizedWeights(
+        scales=scales,
+        biases=biases,
+        group_size=32,
+        bits=4,
+        weight=packed,
+        use_mlx_quantized_linear=True,
+    )
+    x = mx.random.normal((2, 32), dtype=mx.float32)
+    output_bias = mx.array([0.5, -1.0, 1.5, -2.0], dtype=mx.float32)
+    expected = (
+        mx.quantized_matmul(
+            x,
+            packed,
+            scales=scales,
+            biases=biases,
+            transpose=True,
+            group_size=32,
+            bits=4,
+        )
+        + output_bias
+    )
+
+    assert_allclose(mlx_quantized_linear(x, weights, output_bias), expected, mx.float32)
+    assert_allclose(quantized_linear(x, weights, output_bias), expected, mx.float32)
