@@ -133,6 +133,30 @@ def test_task_5_write_creates_new_files_but_observes_existing_files(tmp_path):
     assert other.execute(overwrite) == "wrote new.txt"
 
 
+def test_task_5_surrogate_write_and_edit_return_recoverable_errors(tmp_path):
+    source = tmp_path / "app.py"
+    source.write_text("answer = 1\n", encoding="utf-8")
+    approvals = []
+    workspace = Workspace(
+        ToolPolicy(tmp_path, allow_writes=True),
+        lambda action: approvals.append(action) or True,
+    )
+    workspace.read_file("app.py")
+
+    bad_write = workspace.execute(
+        ToolAction("write_file", {"path": "bad.txt", "content": "\ud800"})
+    )
+    bad_edit = workspace.execute(
+        ToolAction("edit_file", {"path": "app.py", "old": "1", "new": "\ud800"})
+    )
+
+    assert bad_write == "error: content is not valid UTF-8"
+    assert bad_edit == "error: content is not valid UTF-8"
+    assert approvals == []
+    assert not (tmp_path / "bad.txt").exists()
+    assert source.read_text(encoding="utf-8") == "answer = 1\n"
+
+
 def test_task_6_validation_uses_exact_argv_and_records_output(tmp_path):
     allowed = (
         sys.executable,
@@ -164,6 +188,30 @@ def test_task_6_validation_uses_exact_argv_and_records_output(tmp_path):
     assert receipt.exit_state == "error"
     assert receipt.result == result
     assert receipt.changed_artifacts == ()
+
+
+def test_task_6_validation_replaces_non_utf8_output_and_records_receipt(tmp_path):
+    allowed = (
+        sys.executable,
+        "-c",
+        "import sys; sys.stdout.buffer.write(b'ok\\xff\\n')",
+    )
+    store = ReceiptStore()
+    workspace = Workspace(
+        ToolPolicy(tmp_path, allowed_commands=(allowed,)),
+        lambda _action: True,
+        store,
+    )
+
+    result = workspace.execute(
+        ToolAction("run_command", {"argv": list(allowed)}), "non-utf8"
+    )
+    receipt = store.get("non-utf8")
+
+    assert result == "status: 0\noutput:\nok\ufffd\n"
+    assert receipt is not None
+    assert receipt.exit_state == "ok"
+    assert receipt.result == result
 
 
 def test_task_7_duplicate_call_ids_do_not_repeat_an_effect(tmp_path, monkeypatch):
@@ -210,6 +258,11 @@ def test_task_8_jsonl_receipts_reopen_and_detect_tampering(tmp_path):
     path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
     with pytest.raises(AgentError, match="digest"):
         ReceiptStore(path)
+
+    corrupt = tmp_path / "corrupt.jsonl"
+    corrupt.write_bytes(b"\xff\xfe")
+    with pytest.raises(AgentError, match="could not load receipt log"):
+        ReceiptStore(corrupt)
 
 
 def test_task_9_agent_reads_edits_validates_and_finishes(tmp_path):

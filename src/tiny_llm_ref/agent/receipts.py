@@ -98,7 +98,7 @@ class ReceiptStore:
                     if previous is not None and previous != receipt:
                         raise AgentError("tool call id has conflicting receipts")
                     self._by_call[receipt.tool_call_id] = receipt
-            except (OSError, json.JSONDecodeError) as error:
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
                 raise AgentError("could not load receipt log") from error
 
     def put(self, receipt: EffectReceipt) -> EffectReceipt:

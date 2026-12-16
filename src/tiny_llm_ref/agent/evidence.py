@@ -167,7 +167,7 @@ class BoundedEvidenceWorkspace:
 
         if action.tool == "read_file":
             raw_path = action.arguments.get("path")
-            if isinstance(raw_path, str) and raw_path.startswith(".tool-artifacts/"):
+            if isinstance(raw_path, str) and self._is_reserved_artifact_path(raw_path):
                 return self._read_artifact_path(raw_path)
         result = self.workspace.execute(action, tool_call_id)
         data = result.encode("utf-8")
@@ -225,6 +225,13 @@ class BoundedEvidenceWorkspace:
             except UnicodeDecodeError as error:
                 start += max(1, error.end)
         return "", len(data)
+
+    @staticmethod
+    def _is_reserved_artifact_path(raw_path: str) -> bool:
+        if raw_path.startswith(".tool-artifacts/"):
+            return True
+        relative = Path(raw_path)
+        return not relative.is_absolute() and relative.parts[:1] == (".tool-artifacts",)
 
     def _read_artifact_path(self, raw_path: str) -> str:
         match = _RANGE_PATH.fullmatch(raw_path)
