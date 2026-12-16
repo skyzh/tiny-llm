@@ -378,7 +378,9 @@ instantiate_kernel("paged_attention_decode_bf16_d128", paged_attention_decode, b
                 const int global_key = tile_start + key;
                 const int logical_page = global_key / page_size;
                 const int slot = global_key - logical_page * page_size;
-                const int page_id = physical_pages[key];
+                const int page_id = single_page_tile
+                    ? physical_pages[0]
+                    : physical_pages[key];
                 const int page_offset =
                     ((page_id * num_kv_heads + kv_head) * page_size + slot) *
                     HEAD_DIM;
@@ -467,7 +469,9 @@ instantiate_kernel("paged_attention_decode_bf16_d128", paged_attention_decode, b
                 const int global_key = tile_start + key;
                 const int logical_page = global_key / page_size;
                 const int slot = global_key - logical_page * page_size;
-                const int page_id = physical_pages[key];
+                const int page_id = single_page_tile
+                    ? physical_pages[0]
+                    : physical_pages[key];
                 const int page_offset =
                     ((page_id * num_kv_heads + kv_head) * page_size + slot) *
                     HEAD_DIM;
@@ -598,7 +602,9 @@ template <typename T>
                 ? physical_pages[0]
                 : physical_pages[key];
             const int page_offset = ((page_id * num_kv_heads + kv_head) * page_size + slot) * D;
-            kv_tile[idx] = page_id >= 0 && dim < D ? key_pages[page_offset + dim] : 0.0f;
+            kv_tile[idx] = page_id >= 0 && global_key < context && dim < D
+                ? key_pages[page_offset + dim]
+                : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -642,7 +648,9 @@ template <typename T>
                 ? physical_pages[0]
                 : physical_pages[value_key];
             const int page_offset = ((page_id * num_kv_heads + kv_head) * page_size + slot) * D;
-            kv_tile[idx] = page_id >= 0 && dim < D ? value_pages[page_offset + dim] : 0.0f;
+            kv_tile[idx] = page_id >= 0 && global_key < context && dim < D
+                ? value_pages[page_offset + dim]
+                : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
