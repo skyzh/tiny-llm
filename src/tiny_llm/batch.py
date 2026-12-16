@@ -105,6 +105,7 @@ def batch_generate(
     batch_size=5,
     prefill_step=128,
 ):
+    prompts = list(prompts)
     decode_requests: list[Request | None] = [None] * batch_size
     kv_cache = [
         BatchingKvCache(max_active_requests=batch_size, max_seq_len=max_seq_len)

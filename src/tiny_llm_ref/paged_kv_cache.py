@@ -144,7 +144,7 @@ class TinyKvPagedPool:
     def read_page(self, page_id: int) -> tuple[mx.array, mx.array]:
         if self._key_pages is None or self._value_pages is None:
             raise ValueError(f"Page {page_id} has no storage")
-        if page_id >= self.num_pages:
+        if page_id < 0 or page_id >= self.num_pages or page_id >= self.capacity:
             raise ValueError(f"Page {page_id} is out of range")
         return (
             self._key_pages[page_id : page_id + 1],
@@ -170,7 +170,7 @@ class TinyKvPagedPool:
         )
         self.storage_growths += 1
         if self._key_pages is not None and self._value_pages is not None:
-            old_pages = self.num_pages - 1
+            old_pages = self.capacity
             self.copied_pages_on_growth += old_pages
             self.copied_bytes_on_growth += (
                 self._key_pages[:old_pages].nbytes

@@ -120,8 +120,10 @@ class Request:
         self.model = model
         self.detokenizer = self._make_detokenizer(tokenizer)
         self.prefill_tokens = mx.array(
-            tokenizer.encode(prompt, add_special_tokens=False)
+            tokenizer.encode(prompt, add_special_tokens=False), dtype=mx.int32
         )
+        if self.prefill_tokens.size == 0:
+            raise ValueError("prompt must encode to at least one token")
         if max_seq_len is not None and self.prefill_tokens.size > max_seq_len:
             raise ValueError(
                 f"Prompt has {self.prefill_tokens.size} tokens, which exceeds "
@@ -396,6 +398,11 @@ def _batch_generate(
                         or pending_prefill_request.reaches_max_seq_len(max_seq_len)
                     )
                     if request_finished:
+                        finalize = getattr(
+                            pending_prefill_request.detokenizer, "finalize", None
+                        )
+                        if callable(finalize):
+                            finalize()
                         text = pending_prefill_request.text()
                         for request_cache in pending_prefill_request.kv_cache:
                             request_cache.release()
@@ -490,6 +497,9 @@ def _batch_generate(
                                     f"Removing request {i} due to {remove_reason}",
                                     flush=True,
                                 )
+                                finalize = getattr(req.detokenizer, "finalize", None)
+                                if callable(finalize):
+                                    finalize()
                                 text = req.text()
                                 for layer_cache in kv_cache:
                                     layer_cache.remove_request(i)
