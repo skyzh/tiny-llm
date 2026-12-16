@@ -402,7 +402,10 @@ def test_task_3_four_byte_cap_still_rejects_a_supplied_misaligned_range(tmp_path
 @pytest.mark.parametrize(
     ("path", "message"),
     [
+        (".tool-artifacts", "path is malformed"),
         (".tool-artifacts/not-an-id/bytes/0-4", "path is malformed"),
+        ("./.tool-artifacts/not-an-id/bytes/0-4", "path is malformed"),
+        ("./{artifact}/bytes/0-4", "path is malformed"),
         ("{artifact}/bytes/-1-2", "path is malformed"),
         ("{artifact}/bytes/9-2", "0 <= start < end"),
         ("{artifact}/bytes/0-99", "exceeds 16 bytes"),

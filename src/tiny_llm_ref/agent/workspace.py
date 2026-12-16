@@ -226,6 +226,8 @@ class Workspace:
                 cwd=self.policy.root,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=self.policy.command_timeout_seconds,
                 check=False,
             )
@@ -236,9 +238,9 @@ class Workspace:
             stdout = error.stdout or ""
             stderr = error.stderr or ""
             if isinstance(stdout, bytes):
-                stdout = stdout.decode(errors="replace")
+                stdout = stdout.decode("utf-8", errors="replace")
             if isinstance(stderr, bytes):
-                stderr = stderr.decode(errors="replace")
+                stderr = stderr.decode("utf-8", errors="replace")
         except OSError as error:
             raise AgentError(f"could not run command: {error}") from error
         captured = (stdout + stderr)[:_MAX_COMMAND_OUTPUT_CHARS]
@@ -327,7 +329,10 @@ class Workspace:
             self._current_observed(path, relative)
         elif not path.parent.is_dir():
             raise AgentError("parent directory does not exist")
-        data = content.encode()
+        try:
+            data = content.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise AgentError("content is not valid UTF-8") from error
         if len(data) > self.policy.max_write_bytes:
             raise AgentError(f"write exceeds {self.policy.max_write_bytes} bytes")
         return path, relative, data
@@ -340,7 +345,10 @@ class Workspace:
         current = self._current_observed(path, relative)
         if not old or current.count(old) != 1:
             raise AgentError("old text must occur exactly once")
-        data = current.replace(old, new).encode()
+        try:
+            data = current.replace(old, new).encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise AgentError("content is not valid UTF-8") from error
         if len(data) > self.policy.max_write_bytes:
             raise AgentError(f"write exceeds {self.policy.max_write_bytes} bytes")
         return path, relative, data
