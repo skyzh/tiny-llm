@@ -280,10 +280,10 @@ template <typename T>
     const int kv_row = batch * num_kv_heads + kv_head;
 
     constexpr int max_values_per_lane = 8;
-    constexpr int simdgroups_per_query = 32;
+    constexpr int simdgroups_per_query = 16;
     float accumulator[max_values_per_lane] = {0.0f};
     float query_values[max_values_per_lane] = {0.0f};
-    float max_score = -1e30f;
+    float max_score = -INFINITY;
     float sum = 0.0f;
     const int values_per_lane = (dim + 31) / 32;
 
@@ -307,8 +307,10 @@ template <typename T>
         }
         float score = simd_sum(partial);
         if (has_mask) score += mask[query_index * context + position];
+        if (score == -INFINITY) continue;
         const float new_max = max(max_score, score);
-        const float old_factor = fast::exp(max_score - new_max);
+        const float old_factor =
+            max_score == -INFINITY ? 0.0f : fast::exp(max_score - new_max);
         const float score_factor = fast::exp(score - new_max);
         sum = sum * old_factor + score_factor;
         for (int item = 0; item < values_per_lane; ++item) {
@@ -338,14 +340,16 @@ template <typename T>
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float global_max = -1e30f;
+    float global_max = -INFINITY;
     if (simdgroup == 0) {
         for (int group = 0; group < simdgroups_per_query; ++group) {
             global_max = max(global_max, partial_maxima[group]);
         }
         if (lane < simdgroups_per_query) {
             partial_factors[lane] =
-                fast::exp(partial_maxima[lane] - global_max);
+                (global_max == -INFINITY || partial_maxima[lane] == -INFINITY)
+                    ? 0.0f
+                    : fast::exp(partial_maxima[lane] - global_max);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -363,8 +367,9 @@ template <typename T>
             value_sum += partial_accumulators[group * dim + thread_index] *
                          partial_factors[group];
         }
+        const float denom = partial_sums[0];
         out[query_index * dim + thread_index] =
-            static_cast<T>(value_sum / partial_sums[0]);
+            denom == 0.0f ? static_cast<T>(0.0f) : static_cast<T>(value_sum / denom);
     }
 }
 

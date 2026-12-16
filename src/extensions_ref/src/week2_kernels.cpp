@@ -386,7 +386,7 @@ void Week2DecodeAttention::eval_gpu(const std::vector<mx::array> &inputs, std::v
         }
     }
     if (split) encoder.set_bytes(partitions, 20);
-    const int simdgroups_per_query = online_ ? 8 : 32;
+    const int simdgroups_per_query = online_ ? 8 : 16;
     const int heads_per_group = grouped_split ? 4 : 1;
     encoder.set_threadgroup_memory_length(heads_per_group * simdgroups_per_query * (dim + 3) * sizeof(float), 0);
     encoder.dispatch_threadgroups(MTL::Size(q_rows * length / heads_per_group, split ? partitions : 1, 1),
