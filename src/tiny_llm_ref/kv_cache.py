@@ -95,6 +95,15 @@ class BatchingKvCache(TinyKvCache):
         else:
             assert self.HD == (H, D), f"expect {self.HD} but got {H, D}"
         assert B == self.max_active_requests
+        active_caches = [cache for cache in self.kv_caches if cache is not None]
+        if not active_caches:
+            raise ValueError("Cannot update BatchingKvCache without active requests")
+        if self.max_seq_len is not None:
+            for cache in active_caches:
+                if cache.offset + S > self.max_seq_len:
+                    raise ValueError("Dense batch append exceeds max_seq_len")
+        if mask_length is None:
+            mask_length = S
         # Step 1: append each active row into its request cache. This method
         # preserves the legacy dense batch interface for Week 3 Day 1 callers.
         data = []
@@ -103,10 +112,17 @@ class BatchingKvCache(TinyKvCache):
                 data.append(None)
                 continue
             key, value = keys[b : b + 1], values[b : b + 1]
-            new_key, new_value, seq_len, mask = self.kv_caches[b].update_and_fetch(
+            new_key, new_value, seq_len, row_mask = self.kv_caches[b].update_and_fetch(
                 key, value
             )
-            data.append((new_key[0], new_value[0], seq_len, mask))
+            data.append(
+                (
+                    new_key[0],
+                    new_value[0],
+                    seq_len,
+                    row_mask if row_mask is not None else mask,
+                )
+            )
 
         # Step 2: compute seq_len of this batch
         def get_seq_len(data):
@@ -118,24 +134,24 @@ class BatchingKvCache(TinyKvCache):
         seq_len = max(map(get_seq_len, data))
         # Step 3: rebuild one dense batch tensor. True paged attention will
         # replace this with block_table/context_lens metadata.
-        keys = mx.zeros((self.max_active_requests, H, seq_len, D), dtype=key.dtype)
-        values = mx.zeros((self.max_active_requests, H, seq_len, D), dtype=value.dtype)
+        keys = mx.zeros((self.max_active_requests, H, seq_len, D), dtype=keys.dtype)
+        values = mx.zeros((self.max_active_requests, H, seq_len, D), dtype=values.dtype)
         masks = mx.full(
-            (self.max_active_requests, mask_length, seq_len), -mx.inf, dtype=key.dtype
+            (self.max_active_requests, mask_length, seq_len), -mx.inf, dtype=keys.dtype
         )
         for b in range(B):
             if data[b] is None:
                 continue
-            key, value, S, mask = data[b]
+            key, value, S, row_mask = data[b]
             self.staging_copy_bytes += key.nbytes + value.nbytes
             keys[b, :, seq_len - S : seq_len, :] = key
             values[b, :, seq_len - S : seq_len, :] = value
-            if mask is None or mask == "causal":
+            if row_mask is None or row_mask == "causal":
                 masks[b, :, seq_len - S : seq_len] = causal_mask(
                     mask_length, S, dtype=key.dtype
                 )
-            elif isinstance(mask, mx.array):
-                masks[b, :, seq_len - S : seq_len] = mask
+            elif isinstance(row_mask, mx.array):
+                masks[b, :, seq_len - S : seq_len] = row_mask
             else:
                 raise NotImplementedError
         self.last_batch_bytes = keys.nbytes + values.nbytes
@@ -234,8 +250,10 @@ class BatchingKvCache(TinyKvCache):
         )
 
     def add_request(self, prefilled: TinyKvCache, id: int):
-        if id >= self.max_active_requests:
+        if id < 0 or id >= self.max_active_requests:
             raise ValueError(f"Request id {id} is out of range")
+        if self.kv_caches[id] is not None:
+            raise ValueError(f"Request id {id} is already occupied")
         if isinstance(prefilled, TinyKvFullCache) and prefilled.key_values is not None:
             keys, _ = prefilled.key_values
             B, H, _, D = keys.shape
@@ -247,6 +265,8 @@ class BatchingKvCache(TinyKvCache):
         self.kv_caches[id] = prefilled
 
     def remove_request(self, id: int):
+        if id < 0 or id >= self.max_active_requests:
+            raise ValueError(f"Request id {id} is out of range")
         if self.kv_caches[id] is None:
             raise ValueError(f"Request id {id} is not in the cache")
         self.kv_caches[id].release()

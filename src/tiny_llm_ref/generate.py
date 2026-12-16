@@ -98,6 +98,8 @@ def simple_generate_with_kv_cache(
         tokens = mx.array(
             tokenizer.encode(prompt, add_special_tokens=False), dtype=mx.int32
         )
+        if tokens.size == 0:
+            raise ValueError("prompt must encode to at least one token")
         if use_bounded_kv_capacity is None:
             use_bounded_kv_capacity = bool(
                 getattr(model, "use_bounded_kv_capacity", False)
@@ -138,6 +140,11 @@ def simple_generate_with_kv_cache(
             # Otherwise, we add the decoded token size (which is always 1).
             offset += tokens.size
             tokens = token
+        finalize = getattr(detokenizer, "finalize", None)
+        if callable(finalize):
+            finalize()
+            print(detokenizer.last_segment, end="", flush=True)
+        return getattr(detokenizer, "text", "")
     finally:
         if disposable_prefill:
             for layer_cache in kv_cache:
